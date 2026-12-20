@@ -231,7 +231,7 @@ Environment variables. Compose passes the ones marked "compose" from your shell,
 | `BULK_ROWS_PER_SEC` | 2000 | worker | Token bucket rate per job; 0 = off (compose) |
 | `POLL_INTERVAL_MS` | 5000 | worker | Poll for jobs besides `LISTEN` (compose) |
 | `LOCK_TIMEOUT_MS` | 2000 | worker | `lock_timeout` inside a batch (compose) |
-| `LOCK_RETRY_DELAY_MS` | 200 | worker | Wait before retrying a batch after a lock timeout or deadlock (compose) |
+| `LOCK_RETRY_DELAY_MS` | 200 | worker | Wait before retrying a batch after a lock timeout or deadlock; after 5 in a row the slot gives the job up until the next claim (compose) |
 | `MAX_JOB_ITEMS` | 50000 | worker | More matches → job fails `too_many_matches` (compose) |
 | `MAX_ATTEMPTS` | 5 | worker | Claims in a row with no committed progress before `attempts_exceeded` (compose) |
 | `STUCK_AFTER_SEC` | 60 | api | No commit for this long → `stuck` (compose) |

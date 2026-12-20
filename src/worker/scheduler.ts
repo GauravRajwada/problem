@@ -24,6 +24,8 @@ const CANDIDATES_SQL = `
   LIMIT 20`;
 
 const PROGRESS_EVERY_BATCHES = 10;
+// Lock conflicts in a row after which the turn ends, so a row lock held elsewhere cannot hold the slot.
+const LOCK_CONFLICTS_PER_TURN = 5;
 
 type Turn = 'ran' | 'next';
 
@@ -187,7 +189,8 @@ export class WorkerService implements OnApplicationBootstrap, BeforeApplicationS
     let batches = 0;
     let completed = 0;
     let skipped = 0;
-    while (batches < sliceBatches && !this.stopping) {
+    let lockConflicts = 0;
+    while (batches < sliceBatches && !this.stopping && lockConflicts < LOCK_CONFLICTS_PER_TURN) {
       const waitMs = this.buckets.take(job.id, config.batchSize);
       if (waitMs > 0) {
         await this.pause(waitMs);
@@ -199,10 +202,12 @@ export class WorkerService implements OnApplicationBootstrap, BeforeApplicationS
       } catch (err) {
         if (!isLockConflict(err)) throw err;
         turn.error = err as Error;
-        log('batch_lock_retry', { slot, job_id: job.id, code: (err as DatabaseError).code });
-        await this.pause(config.lockRetryDelayMs);
+        lockConflicts++;
+        log('batch_lock_retry', { slot, job_id: job.id, code: (err as DatabaseError).code, in_a_row: lockConflicts });
+        if (lockConflicts < LOCK_CONFLICTS_PER_TURN) await this.pause(config.lockRetryDelayMs);
         continue;
       }
+      lockConflicts = 0;
       if (result.done) {
         this.buckets.forget(job.id);
         log('job_completed', { slot, job_id: job.id, batches, completed, skipped, ms: Date.now() - started });
@@ -215,10 +220,14 @@ export class WorkerService implements OnApplicationBootstrap, BeforeApplicationS
         log('progress', { slot, job_id: job.id, batches, completed, skipped, ms: Date.now() - started });
       }
     }
-    // Clean end of a turn: slice used up, or shutdown after the current batch.
+    // Clean end of a turn: slice used up, shutdown after the current batch, or too many lock conflicts in a row.
+    // Waiting on a lock is not a crash: that turn takes back its own claim instead of clearing earlier ones.
+    const lockWait = lockConflicts >= LOCK_CONFLICTS_PER_TURN;
     await client.query('BEGIN');
-    await updateJob(client, job.id, 'attempts = 0', [], `AND status = 'in_progress'`);
+    await updateJob(client, job.id, lockWait ? 'attempts = GREATEST(attempts - 1, 0)' : 'attempts = 0', [], `AND status = 'in_progress'`);
     await client.query('COMMIT');
-    log('slice_end', { slot, job_id: job.id, batches, completed, skipped, ms: Date.now() - started, stopping: this.stopping });
+    log('slice_end', {
+      slot, job_id: job.id, batches, completed, skipped, ms: Date.now() - started, stopping: this.stopping, lock_wait: lockWait,
+    });
   }
 }
