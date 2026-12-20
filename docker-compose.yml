@@ -53,6 +53,7 @@ services:
   api:
     <<: *app
     command: ["node", "dist/src/main.js"]
+    restart: unless-stopped
     ports:
       - "3000:3000"
     healthcheck:
@@ -67,6 +68,7 @@ services:
   worker:
     <<: *app
     command: ["node", "dist/src/worker.js"]
+    restart: unless-stopped
     # SIGTERM lets the current batch finish; a batch is well under a second at the defaults.
     stop_grace_period: 30s
     depends_on:

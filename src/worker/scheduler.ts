@@ -52,7 +52,6 @@ export class WorkerService implements OnApplicationBootstrap, BeforeApplicationS
   constructor(@Inject(WORKER_POOL) private readonly pool: Pool) {}
 
   onApplicationBootstrap(): void {
-    this.pool.on('error', (err) => log('pool_idle_client_error', { error: err.message }));
     void this.listener.start();
     this.pollTimer = setInterval(() => this.wake(), config.pollIntervalMs);
     for (let slot = 0; slot < config.workerSlots; slot++) this.slots.push(this.slotLoop(slot));
