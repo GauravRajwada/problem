@@ -2,8 +2,9 @@
 // round 2 ("by_id", guard `status = 'pending'`) and with the guard written as "not final yet" ("not_final",
 // `status NOT IN ('completed', 'skipped')`, the same rows under the CHECK on job_items.status). Each setup runs
 // in a transaction that is rolled back; each statement runs under a savepoint that is rolled back.
-// Setups: job_items statistics taken while only finished items existed ("stale", the state after any earlier job),
-// or right after the selection ("fresh"); jobs of 50,000 and 500,000 items; "early" = every item pending, "late" =
+// Setups: job_items never analyzed ("none", a new database; only on a stack where job_items has no statistics
+// yet, e.g. right after `run.mjs fresh`), statistics taken while only finished items existed ("stale", the state
+// after any earlier job), or right after the selection ("fresh"); jobs of 50,000 and 500,000 items; "early" = every item pending, "late" =
 // the first 90 % already finished (inserted as finished, the state after vacuum).
 //   node scripts/bench/explain-fixes-2.mjs [--repeat 3]
 import { saveResult, withDb } from './lib.mjs';
@@ -45,7 +46,10 @@ async function main() {
       `INSERT INTO jobs (workspace_id, idempotency_key, filter_stage_id, target_stage_id, status, created_by)
        VALUES ($1, gen_random_uuid(), $2, $3, 'completed', 1) RETURNING id`, [ws, newLead, target])).rows[0].id;
 
-    for (const stats of ['stale', 'fresh']) {
+    const analyzed = (await c.query(
+      `SELECT last_analyze IS NOT NULL OR last_autoanalyze IS NOT NULL AS yes FROM pg_stat_user_tables WHERE relname = 'job_items'`)).rows[0].yes;
+    // ANALYZE writes relpages/reltuples even when its transaction rolls back, so "none" must run first.
+    for (const stats of analyzed ? ['stale', 'fresh'] : ['none', 'stale', 'fresh']) {
       for (const size of [50000, 500000]) {
         for (const phase of ['early', 'late']) {
           await c.query('BEGIN');
@@ -53,7 +57,7 @@ async function main() {
           await c.query(
             `INSERT INTO job_items (job_id, opportunity_id, from_stage_id, status)
              SELECT $1, id, stage_id, 'completed' FROM opportunities WHERE workspace_id = $2 ORDER BY id LIMIT 300`, [old, ws]);
-          await c.query('ANALYZE job_items');
+          if (stats !== 'none') await c.query('ANALYZE job_items');
           const job = await mkJob();
           const available = (await c.query(
             'SELECT count(*)::int AS n FROM opportunities WHERE workspace_id = $1 AND stage_id <> $2', [ws, target])).rows[0].n;
@@ -67,9 +71,10 @@ async function main() {
           const batch = (await c.query(PENDING, [job])).rows;
           const ids = batch.map((r) => r.id);
           for (let r = 0; r < REPEAT; r++) {
-            for (const [name, sql, params] of [['by_id', BY_ID, [ids, [], []]], ['not_final', NOT_FINAL, [ids, [], []]]]) {
+            for (const [name, sql, noSeq] of [['by_id', BY_ID, false], ['not_final', NOT_FINAL, false], ['not_final_noseq', NOT_FINAL, true]]) {
               await c.query('SAVEPOINT s');
-              const plan = (await c.query(`EXPLAIN (ANALYZE, BUFFERS) ${sql}`, params)).rows.map((x) => x['QUERY PLAN']);
+              if (noSeq) await c.query(`SELECT set_config('enable_seqscan', 'off', true)`);
+              const plan = (await c.query(`EXPLAIN (ANALYZE, BUFFERS) ${sql}`, [ids, [], []])).rows.map((x) => x['QUERY PLAN']);
               await c.query('ROLLBACK TO SAVEPOINT s');
               (out[`${stats}__${size}__${phase}__${name}`] ??= []).push({ ms: execMs(plan), items: inserted.rowCount, finished, lines: keyLines(plan) });
             }
