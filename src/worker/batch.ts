@@ -52,8 +52,8 @@ export async function processBatch(
     const moveIds: number[] = [];
     const moveStatuses: string[] = [];
     const itemIds: number[] = [];
-    const itemStatuses: string[] = [];
-    const itemRemarks: Array<string | null> = [];
+    const skippedIds: number[] = [];
+    const skippedRemarks: string[] = [];
     for (const item of items.rows) {
       const deal = dealById.get(item.opportunity_id);
       if (!deal) throw new Error(`opportunity ${item.opportunity_id} of job ${job.id} not found`);
@@ -61,14 +61,13 @@ export async function processBatch(
       if (deal.stage_id === item.from_stage_id) {
         moveIds.push(deal.id);
         moveStatuses.push(deal.status);
-        itemStatuses.push('completed');
-        itemRemarks.push(null);
-      } else if (deal.stage_id === job.target_stage_id) {
-        itemStatuses.push('skipped');
-        itemRemarks.push('already_in_target');
       } else {
-        itemStatuses.push('skipped');
-        itemRemarks.push(`stage_changed: expected ${item.from_stage_id}, found ${deal.stage_id}`);
+        skippedIds.push(item.id);
+        skippedRemarks.push(
+          deal.stage_id === job.target_stage_id
+            ? 'already_in_target'
+            : `stage_changed: expected ${item.from_stage_id}, found ${deal.stage_id}`,
+        );
       }
     }
 
@@ -85,13 +84,15 @@ export async function processBatch(
       );
     }
 
+    // One table, reached by primary key: no join whose order depends on job_items statistics.
     const marked = await client.query<{ status: string }>(
-      `UPDATE job_items ji
-       SET status = u.status, remark = u.remark, updated_at = now()
-       FROM unnest($1::bigint[], $2::text[], $3::text[]) AS u(id, status, remark)
-       WHERE ji.id = u.id AND ji.status = 'pending'
-       RETURNING ji.status`,
-      [itemIds, itemStatuses, itemRemarks],
+      `UPDATE job_items
+       SET status = CASE WHEN id = ANY($2::bigint[]) THEN 'skipped' ELSE 'completed' END,
+           remark = ($3::text[])[array_position($2::bigint[], id)],
+           updated_at = now()
+       WHERE id = ANY($1::bigint[]) AND status = 'pending'
+       RETURNING status`,
+      [itemIds, skippedIds, skippedRemarks],
     );
     const completed = marked.rows.filter((r) => r.status === 'completed').length;
     const skipped = marked.rows.length - completed;
