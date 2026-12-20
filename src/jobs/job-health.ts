@@ -14,21 +14,32 @@ const LOCK_HELD_SQL = `
       AND granted
   ) AS held`;
 
-// Newest in_progress history row at least the window old; else the oldest in_progress row.
+// Base row for the recent rate. Rows with processed = 0 are the selection rows (their time includes the
+// selection), so they are used only while no batch has committed: newest batch row at least the window
+// old, else the first batch row, else the oldest in_progress row.
 const RATE_BASE_SQL = `
   SELECT processed, extract(epoch FROM now() - created_at)::float8 AS secs
   FROM (
     (SELECT total_items_completed + total_items_skipped AS processed, created_at, 1 AS pref
      FROM job_history
-     WHERE job_id = $1 AND status = 'in_progress' AND created_at <= now() - make_interval(secs => $2)
+     WHERE job_id = $1 AND status = 'in_progress' AND total_items_completed + total_items_skipped > 0
+       AND created_at <= now() - make_interval(secs => $2)
      ORDER BY created_at DESC, id DESC LIMIT 1)
     UNION ALL
     (SELECT total_items_completed + total_items_skipped, created_at, 2
+     FROM job_history
+     WHERE job_id = $1 AND status = 'in_progress' AND total_items_completed + total_items_skipped > 0
+     ORDER BY id LIMIT 1)
+    UNION ALL
+    (SELECT total_items_completed + total_items_skipped, created_at, 3
      FROM job_history
      WHERE job_id = $1 AND status = 'in_progress'
      ORDER BY id LIMIT 1)
   ) base
   ORDER BY pref LIMIT 1`;
+
+// A rate over a shorter span is noise (one batch more or less), so it is not judged yet.
+const MIN_RATE_SPAN_SEC = Math.min(10, config.rateWindowSec);
 
 export interface HealthInput {
   id: number;
@@ -49,7 +60,7 @@ export async function jobHealth(pool: Pool, job: HealthInput): Promise<JobHealth
   if (job.idle_sec > config.stuckAfterSec) return 'stuck';
 
   const base = await pool.query<{ processed: number; secs: number }>(RATE_BASE_SQL, [job.id, config.rateWindowSec]);
-  if (base.rows.length > 0 && base.rows[0].secs > 0) {
+  if (base.rows.length > 0 && base.rows[0].secs >= MIN_RATE_SPAN_SEC && base.rows[0].secs > 0) {
     const processedNow = job.total_items_completed + job.total_items_skipped;
     const rate = (processedNow - base.rows[0].processed) / base.rows[0].secs;
     if (rate < config.slowBelowRowsPerSec) return 'slow';
