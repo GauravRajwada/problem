@@ -102,3 +102,44 @@ test('SIGKILL the worker at ~60 %, a new worker finishes the job correctly', asy
   );
   assert.equal((await api.allItems(ws.ref, ref, 'pending')).length, 0, 'no pending items after completion');
 });
+
+// Guards: a committed batch is progress and resets jobs.attempts, so crashes that each come after
+// progress never add up to attempts_exceeded. SLICE_BATCHES is large so no clean slice end resets it.
+test('SIGKILL more than MAX_ATTEMPTS times, each after a committed batch: the job still completes', async (t) => {
+  const MAX_ATTEMPTS = 2;
+  const KILLS = MAX_ATTEMPTS + 2;
+  const env = { ...WORKER_ENV, BATCH_SIZE: '50', BULK_ROWS_PER_SEC: '200', SLICE_BATCHES: '1000', MAX_ATTEMPTS: String(MAX_ATTEMPTS) };
+  const ws = await createWorkspace(pool, 'resume-kills');
+  const from = ws.stages[0];
+  const target = ws.stages[3];
+  await insertDeals(pool, ws, from, DEALS);
+  const sub = await api.submitJob(ws.ref, { stage_id: from }, target);
+  expectStatus(sub, 202, 'submit');
+  const ref = sub.body.reference_id;
+  const jobId = await jobIdOf(pool, ref);
+
+  let before = 0;
+  for (let k = 1; k <= KILLS; k++) {
+    const w = startWorker(env);
+    const seen = await waitForJob(
+      api, ws.ref, ref, `a committed batch after start ${k}`,
+      (j) => j.status !== 'in_progress' && j.status !== 'created' ? true : j.total_items_completed > before,
+      30000, [w],
+    );
+    await kill(w, 'SIGKILL');
+    assert.equal(seen.status, 'in_progress', `run ${k}: job must still be running, got ${seen.status} ${seen.remark ?? ''}`);
+    assert.ok(seen.total_items_completed < DEALS, `run ${k}: job finished before the kill; lower BULK_ROWS_PER_SEC`);
+    const idle = await waitForJob(api, ws.ref, ref, 'lock released', (j) => j.health === 'waiting_for_worker', 10000);
+    t.diagnostic(`kill ${k}: committed ${idle.total_items_completed} (was ${before})`);
+    before = idle.total_items_completed;
+  }
+
+  const last = startWorker({ ...env, BULK_ROWS_PER_SEC: '0' });
+  const done = await waitForJob(api, ws.ref, ref, 'completed', (j) => j.status === 'completed' || j.status === 'failed', 60000, [last]);
+  await kill(last);
+  assert.equal(done.status, 'completed', `job must complete, got ${done.status} ${done.remark ?? ''}`);
+  const c = await assertJobConsistent(pool, jobId, assert);
+  assert.equal(c.completed, DEALS);
+  const claims = await scalar(pool, `SELECT count(*)::int FROM job_history WHERE job_id = $1 AND attempts = 1`, [jobId]);
+  assert.ok(claims >= KILLS + 1, `every run claimed the job, got ${claims} claims`);
+});

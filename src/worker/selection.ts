@@ -77,7 +77,7 @@ export async function runSelection(client: PoolClient, jobId: number, maxJobItem
       await client.query('COMMIT');
       return 'completed_empty';
     }
-    await updateJob(client, jobId, 'total_items = $2', [count]);
+    await updateJob(client, jobId, 'total_items = $2, attempts = 0', [count]);
     await client.query('COMMIT');
     return 'selected';
   } catch (err) {

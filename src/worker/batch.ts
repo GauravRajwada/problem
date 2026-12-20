@@ -99,7 +99,8 @@ export async function processBatch(
     await updateJob(
       client,
       job.id,
-      'total_items_completed = total_items_completed + $2, total_items_skipped = total_items_skipped + $3',
+      // A committed batch is progress: crashes after it do not count towards MAX_ATTEMPTS.
+      'total_items_completed = total_items_completed + $2, total_items_skipped = total_items_skipped + $3, attempts = 0',
       [completed, skipped],
     );
     await client.query('COMMIT');
