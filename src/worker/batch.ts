@@ -1,0 +1,111 @@
+import { PoolClient } from 'pg';
+import { rollbackQuietly, updateJob } from './job-write';
+
+export interface BatchJob {
+  id: number;
+  target_stage_id: number;
+  created_by: number;
+}
+
+export interface BatchResult {
+  completed: number;
+  skipped: number;
+  done: boolean;
+}
+
+/**
+ * LLD 5.3: one batch in one transaction, or (no pending items) marks the job completed.
+ * Does not take or release the advisory lock. On error it rolls back and rethrows.
+ */
+export async function processBatch(
+  client: PoolClient,
+  job: BatchJob,
+  batchSize: number,
+  lockTimeoutMs: number,
+): Promise<BatchResult> {
+  await client.query('BEGIN');
+  try {
+    await client.query(`SELECT set_config('lock_timeout', $1, true)`, [`${lockTimeoutMs}ms`]);
+
+    const items = await client.query<{ id: number; opportunity_id: number; from_stage_id: number }>(
+      `SELECT id, opportunity_id, from_stage_id
+       FROM job_items
+       WHERE job_id = $1 AND status = 'pending'
+       ORDER BY opportunity_id
+       LIMIT $2
+       FOR UPDATE`,
+      [job.id, batchSize],
+    );
+
+    if (items.rows.length === 0) {
+      await updateJob(client, job.id, `status = 'completed', attempts = 0`, [], `AND status = 'in_progress'`);
+      await client.query('COMMIT');
+      return { completed: 0, skipped: 0, done: true };
+    }
+
+    const deals = await client.query<{ id: number; stage_id: number; status: string }>(
+      `SELECT id, stage_id, status FROM opportunities WHERE id = ANY($1::bigint[]) ORDER BY id FOR NO KEY UPDATE`,
+      [items.rows.map((i) => i.opportunity_id)],
+    );
+    const dealById = new Map(deals.rows.map((d) => [d.id, d]));
+
+    const moveIds: number[] = [];
+    const moveStatuses: string[] = [];
+    const itemIds: number[] = [];
+    const itemStatuses: string[] = [];
+    const itemRemarks: Array<string | null> = [];
+    for (const item of items.rows) {
+      const deal = dealById.get(item.opportunity_id);
+      if (!deal) throw new Error(`opportunity ${item.opportunity_id} of job ${job.id} not found`);
+      itemIds.push(item.id);
+      if (deal.stage_id === item.from_stage_id) {
+        moveIds.push(deal.id);
+        moveStatuses.push(deal.status);
+        itemStatuses.push('completed');
+        itemRemarks.push(null);
+      } else if (deal.stage_id === job.target_stage_id) {
+        itemStatuses.push('skipped');
+        itemRemarks.push('already_in_target');
+      } else {
+        itemStatuses.push('skipped');
+        itemRemarks.push(`stage_changed: expected ${item.from_stage_id}, found ${deal.stage_id}`);
+      }
+    }
+
+    if (moveIds.length > 0) {
+      await client.query(
+        `UPDATE opportunities SET stage_id = $1, updated_by = $2, updated_at = now() WHERE id = ANY($3::bigint[])`,
+        [job.target_stage_id, job.created_by, moveIds],
+      );
+      await client.query(
+        `INSERT INTO opportunity_history (opportunity_id, stage_id, status, job_id, created_by)
+         SELECT m.id, $1, m.status, $2, $3
+         FROM unnest($4::bigint[], $5::text[]) AS m(id, status)`,
+        [job.target_stage_id, job.id, job.created_by, moveIds, moveStatuses],
+      );
+    }
+
+    const marked = await client.query<{ status: string }>(
+      `UPDATE job_items ji
+       SET status = u.status, remark = u.remark, updated_at = now()
+       FROM unnest($1::bigint[], $2::text[], $3::text[]) AS u(id, status, remark)
+       WHERE ji.id = u.id AND ji.status = 'pending'
+       RETURNING ji.status`,
+      [itemIds, itemStatuses, itemRemarks],
+    );
+    const completed = marked.rows.filter((r) => r.status === 'completed').length;
+    const skipped = marked.rows.length - completed;
+
+    await updateJob(
+      client,
+      job.id,
+      'total_items_completed = total_items_completed + $2, total_items_skipped = total_items_skipped + $3',
+      [completed, skipped],
+    );
+    await client.query('COMMIT');
+    return { completed, skipped, done: false };
+  } catch (err) {
+    await rollbackQuietly(client);
+    throw err;
+  }
+}
