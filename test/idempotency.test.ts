@@ -137,3 +137,27 @@ test('same filter again after the first job completed creates a new job (202)', 
   assert.notEqual(second.body.reference_id, first.body.reference_id);
   assert.equal(await scalar(pool, 'SELECT count(*)::int FROM jobs WHERE workspace_id = $1', [ws.id]), 2);
 });
+
+// Guards: UNIQUE (workspace_id, idempotency_key) on its own. Once the job is completed the active-filter index
+// no longer applies, so only the key index turns a late retry into a replay instead of a second job.
+test('same key and body after the job completed is a 200 replay of the first job', async () => {
+  const ws = await createWorkspace(pool, 'idem-key-after-done');
+  await insertDeals(pool, ws, ws.stages[0], 20);
+  const key = randomUUID();
+  const filter = { stage_id: ws.stages[0] };
+  const first = await api.submitJob(ws.ref, filter, ws.stages[2], key);
+  expectStatus(first, 202, 'first submit');
+
+  const worker = startWorker();
+  try {
+    await waitForJob(api, ws.ref, first.body.reference_id, 'completed', (j) => j.status === 'completed', 30000, [worker]);
+  } finally {
+    await kill(worker);
+  }
+
+  const retry = await api.submitJob(ws.ref, filter, ws.stages[2], key);
+  expectStatus(retry, 200, 'same key and body after completion');
+  assert.equal(retry.body.reference_id, first.body.reference_id);
+  assert.equal(retry.body.status, 'completed');
+  assert.equal(await jobsWithKey(key), 1);
+});
