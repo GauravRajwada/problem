@@ -84,13 +84,15 @@ export async function processBatch(
       );
     }
 
-    // One table, reached by primary key: no join whose order depends on job_items statistics.
+    // One table, reached by primary key, no join. The pending guard is written as "not final" (same rows under
+    // the CHECK on status) so it cannot match the partial index job_items_pending: with stale statistics the
+    // planner would otherwise walk every pending item of the job. The cost stays O(batch) at any job size.
     const marked = await client.query<{ status: string }>(
       `UPDATE job_items
        SET status = CASE WHEN id = ANY($2::bigint[]) THEN 'skipped' ELSE 'completed' END,
            remark = ($3::text[])[array_position($2::bigint[], id)],
            updated_at = now()
-       WHERE id = ANY($1::bigint[]) AND status = 'pending'
+       WHERE id = ANY($1::bigint[]) AND status NOT IN ('completed', 'skipped')
        RETURNING status`,
       [itemIds, skippedIds, skippedRemarks],
     );
