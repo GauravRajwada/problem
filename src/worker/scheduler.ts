@@ -1,7 +1,7 @@
 import { BeforeApplicationShutdown, Inject, Injectable, OnApplicationBootstrap } from '@nestjs/common';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { DatabaseError, Pool, PoolClient } from 'pg';
-import { config } from '../config/config';
+import { config, IDLE_SESSION_TIMEOUT_SEC } from '../config/config';
 import { BatchJob, processBatch } from './batch';
 import { updateJob } from './job-write';
 import { JobsListener } from './listener';
@@ -116,7 +116,9 @@ export class WorkerService implements OnApplicationBootstrap, BeforeApplicationS
     const turn: { error?: Error; jobId?: number } = {};
     try {
       if (!this.configured.has(client)) {
-        await client.query(`SET idle_in_transaction_session_timeout = '60s'; SET idle_session_timeout = '60s'`);
+        await client.query(
+          `SET idle_in_transaction_session_timeout = '60s'; SET idle_session_timeout = '${IDLE_SESSION_TIMEOUT_SEC}s'`,
+        );
         this.configured.add(client);
       }
       const { rows } = await client.query<{ id: number }>(CANDIDATES_SQL);

@@ -27,4 +27,14 @@ export const config = {
   workerPoolSize: int('WORKER_POOL_SIZE', workerSlots + 2),
 } as const;
 
+// Worker sessions are closed by the server after this long idle; a rate-limit pause is idle time.
+export const IDLE_SESSION_TIMEOUT_SEC = 60;
+
+if (config.bulkRowsPerSec > 0 && config.batchSize >= IDLE_SESSION_TIMEOUT_SEC * config.bulkRowsPerSec) {
+  throw new Error(
+    `BATCH_SIZE / BULK_ROWS_PER_SEC must be under ${IDLE_SESSION_TIMEOUT_SEC} s (the worker's idle_session_timeout), ` +
+      `got ${config.batchSize} / ${config.bulkRowsPerSec}`,
+  );
+}
+
 export type Config = typeof config;

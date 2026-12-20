@@ -108,3 +108,12 @@ test('worker refuses to start with a zero BATCH_SIZE, POLL_INTERVAL_MS, WORKER_S
     assert.match(bad.output(), new RegExp(`${name} must be an integer >= 1, got "0"`));
   }
 });
+
+// Guards: the rate-limit pause must fit in idle_session_timeout (60 s), or the server ends the session mid-turn.
+test('worker refuses to start when BATCH_SIZE / BULK_ROWS_PER_SEC is 60 s or more', async () => {
+  const bad = startWorker({ BATCH_SIZE: '500', BULK_ROWS_PER_SEC: '5' });
+  const code = await Promise.race([bad.exited, sleep(10000).then(() => 'running')]);
+  if (code === 'running') await kill(bad);
+  assert.equal(code, 1, `worker must exit with code 1, got ${code}`);
+  assert.match(bad.output(), /BATCH_SIZE \/ BULK_ROWS_PER_SEC must be under 60 s .*got 500 \/ 5/);
+});
