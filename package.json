@@ -2,7 +2,7 @@
   "name": "bulk-stage-move",
   "version": "1.0.0",
   "scripts": {
-    "test": "node --test --test-concurrency=1 dist/test/",
+    "test": "node --test --test-concurrency=1 \"dist/test/*.test.js\"",
     "build": "tsc -p .",
     "start:api": "node dist/src/main.js",
     "start:worker": "node dist/src/worker.js",
