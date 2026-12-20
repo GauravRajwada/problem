@@ -1,0 +1,8 @@
+node_modules
+dist
+reports
+problem.pdf
+prompt-goal.md
+.git
+.env
+*.log
