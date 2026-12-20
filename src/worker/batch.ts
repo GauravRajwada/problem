@@ -25,7 +25,11 @@ export async function processBatch(
 ): Promise<BatchResult> {
   await client.query('BEGIN');
   try {
-    await client.query(`SELECT set_config('lock_timeout', $1, true)`, [`${lockTimeoutMs}ms`]);
+    // Every statement below is keyed by the job id or the batch's ids. Without job_items statistics (a new
+    // database) the planner takes job_items for tiny and scans all of it; seq scans off keeps it on the keys.
+    await client.query(`SELECT set_config('lock_timeout', $1, true), set_config('enable_seqscan', 'off', true)`, [
+      `${lockTimeoutMs}ms`,
+    ]);
 
     const items = await client.query<{ id: number; opportunity_id: number; from_stage_id: number }>(
       `SELECT id, opportunity_id, from_stage_id
@@ -86,7 +90,8 @@ export async function processBatch(
 
     // One table, reached by primary key, no join. The pending guard is written as "not final" (same rows under
     // the CHECK on status) so it cannot match the partial index job_items_pending: with stale statistics the
-    // planner would otherwise walk every pending item of the job. The cost stays O(batch) at any job size.
+    // planner would otherwise walk every pending item of the job. With seq scans off (above), the cost stays
+    // O(batch) at any job size and with any statistics.
     const marked = await client.query<{ status: string }>(
       `UPDATE job_items
        SET status = CASE WHEN id = ANY($2::bigint[]) THEN 'skipped' ELSE 'completed' END,
