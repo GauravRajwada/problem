@@ -77,12 +77,16 @@ export class JobsService {
     const { rows } = await this.db.pool.query(
       `SELECT ji.id, ji.opportunity_id, o.name AS opportunity_name, ji.from_stage_id, s.name AS from_stage_name,
               ji.status, ji.remark, ji.updated_at
-       FROM job_items ji
+       FROM (
+         SELECT id, opportunity_id, from_stage_id, status, remark, updated_at
+         FROM job_items
+         WHERE job_id = $1 AND ($2::text IS NULL OR status = $2)
+         ORDER BY id
+         LIMIT $3 OFFSET $4
+       ) ji
        JOIN opportunities o ON o.id = ji.opportunity_id
        JOIN stages s ON s.id = ji.from_stage_id
-       WHERE ji.job_id = $1 AND ($2::text IS NULL OR ji.status = $2)
-       ORDER BY ji.id
-       LIMIT $3 OFFSET $4`,
+       ORDER BY ji.id`,
       [job.rows[0].id, status, paging.limit + 1, paging.offset],
     );
     return page(rows, paging);
