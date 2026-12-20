@@ -654,7 +654,7 @@ Trade-offs: a job blocked from its first batch shows `progressing` for up to 10 
 
 Defaults are starting points; the benchmark sets the final values.
 
-**As built:** the benchmark kept every default (`BENCHMARKS.md`). Also read: `DATABASE_URL`, `PORT` (3000), and `TEST_DATABASE_URL` (tests). The 10 s minimum span for the health rate (section 6) is a constant, not a setting.
+**As built:** the benchmark kept every default (`BENCHMARKS.md`). Also read: `DATABASE_URL`, `PORT` (3000), and `TEST_DATABASE_URL` (tests). The 10 s minimum span for the health rate (section 6) is a constant, not a setting. Every setting must be an integer ≥ 0, and `BATCH_SIZE`, `POLL_INTERVAL_MS`, `WORKER_SLOTS`, `MAX_ATTEMPTS` and `MAX_JOB_ITEMS` ≥ 1; otherwise the process exits at start with a message naming the setting (`BATCH_SIZE=0` completed a job without moving anything).
 
 ## 8. Tests (end-to-end, real PostgreSQL)
 

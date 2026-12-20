@@ -225,15 +225,15 @@ Environment variables. Compose passes the ones marked "compose" from your shell,
 |---|---|---|---|
 | `DATABASE_URL` | `postgres://postgres:postgres@localhost:5432/bulk` (compose: `…@db:5432/bulk`) | all | PostgreSQL connection |
 | `PORT` | 3000 | api | HTTP port |
-| `BATCH_SIZE` | 500 | worker | Items per batch transaction (compose) |
+| `BATCH_SIZE` | 500 | worker | Items per batch transaction, ≥ 1 (compose) |
 | `SLICE_BATCHES` | 20 | worker | Batches before a slot gives the job up (compose) |
-| `WORKER_SLOTS` | 4 | worker | Jobs one worker process runs at once (compose) |
+| `WORKER_SLOTS` | 4 | worker | Jobs one worker process runs at once, ≥ 1 (compose) |
 | `BULK_ROWS_PER_SEC` | 2000 | worker | Token bucket rate per job; 0 = off (compose) |
-| `POLL_INTERVAL_MS` | 5000 | worker | Poll for jobs besides `LISTEN` (compose) |
+| `POLL_INTERVAL_MS` | 5000 | worker | Poll for jobs besides `LISTEN`, ≥ 1 (compose) |
 | `LOCK_TIMEOUT_MS` | 2000 | worker | `lock_timeout` inside a batch (compose) |
 | `LOCK_RETRY_DELAY_MS` | 200 | worker | Wait before retrying a batch after a lock timeout or deadlock; after 5 in a row the slot gives the job up until the next claim (compose) |
-| `MAX_JOB_ITEMS` | 50000 | worker | More matches → job fails `too_many_matches` (compose) |
-| `MAX_ATTEMPTS` | 5 | worker | Claims in a row with no committed progress before `attempts_exceeded` (compose) |
+| `MAX_JOB_ITEMS` | 50000 | worker | More matches → job fails `too_many_matches`, ≥ 1 (compose) |
+| `MAX_ATTEMPTS` | 5 | worker | Claims in a row with no committed progress before `attempts_exceeded`, ≥ 1 (compose) |
 | `STUCK_AFTER_SEC` | 60 | api | No commit for this long → `stuck` (compose) |
 | `SLOW_BELOW_ROWS_PER_SEC` | 200 | api | Rate under this → `slow` (compose) |
 | `RATE_WINDOW_SEC` | 30 | api | Window for the recent rate (compose) |
@@ -242,6 +242,8 @@ Environment variables. Compose passes the ones marked "compose" from your shell,
 | `TEST_DATABASE_URL` | `postgres://postgres:postgres@localhost:55432/bulk_test` (compose: `…@db:5432/bulk_test`) | tests | Test database |
 
 The 10 s before a rate is judged is a constant (`min(10, RATE_WINDOW_SEC)`), not a setting.
+
+Every setting must be an integer ≥ 0 (≥ 1 where marked). Otherwise the process exits at start with a message naming the setting.
 
 ## Design decisions (short)
 

@@ -3,7 +3,7 @@ import { after, before, test } from 'node:test';
 import { Pool } from 'pg';
 import { createWorkspace, insertDeals, jobIdOf, prepareDatabase, scalar } from './helpers/db';
 import { Api, expectStatus, waitForJob } from './helpers/http';
-import { killAll, Proc, startApi, startWorker } from './helpers/procs';
+import { kill, killAll, Proc, sleep, startApi, startWorker } from './helpers/procs';
 
 const MAX_JOB_ITEMS = 50;
 const MAX_ATTEMPTS = 3;
@@ -95,4 +95,16 @@ test('a job whose batch always errors fails with attempts_exceeded after MAX_ATT
   );
   const pending = await api.allItems(ws.ref, sub.body.reference_id, 'pending');
   assert.equal(pending.length, 10, 'a failed job lists its unfinished deals as pending');
+});
+
+// Guards: setting minimums in src/config/config.ts. A zero batch size would complete a job without moving
+// anything; a zero poll interval spins. The worker refuses to start instead.
+test('worker refuses to start with a zero BATCH_SIZE, POLL_INTERVAL_MS, WORKER_SLOTS, MAX_ATTEMPTS or MAX_JOB_ITEMS', async () => {
+  for (const name of ['BATCH_SIZE', 'POLL_INTERVAL_MS', 'WORKER_SLOTS', 'MAX_ATTEMPTS', 'MAX_JOB_ITEMS']) {
+    const bad = startWorker({ [name]: '0' });
+    const code = await Promise.race([bad.exited, sleep(10000).then(() => 'running')]);
+    if (code === 'running') await kill(bad);
+    assert.equal(code, 1, `${name}=0: worker must exit with code 1, got ${code}`);
+    assert.match(bad.output(), new RegExp(`${name} must be an integer >= 1, got "0"`));
+  }
 });
