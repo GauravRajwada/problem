@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { Pool } from 'pg';
 import { createWorkspace, insertDeals, jobIdOf, prepareDatabase, scalar } from './helpers/db';
 import { Api, expectStatus, waitForJob } from './helpers/http';
-import { kill, killAll, Proc, sleep, startApi, startWorker } from './helpers/procs';
+import { kill, killAll, Proc, startApi, startWorker } from './helpers/procs';
 
 const MAX_JOB_ITEMS = 50;
 const MAX_ATTEMPTS = 3;
@@ -102,7 +103,7 @@ test('a job whose batch always errors fails with attempts_exceeded after MAX_ATT
 test('worker refuses to start with a zero BATCH_SIZE, POLL_INTERVAL_MS, WORKER_SLOTS, MAX_ATTEMPTS or MAX_JOB_ITEMS', async () => {
   for (const name of ['BATCH_SIZE', 'POLL_INTERVAL_MS', 'WORKER_SLOTS', 'MAX_ATTEMPTS', 'MAX_JOB_ITEMS']) {
     const bad = startWorker({ [name]: '0' });
-    const code = await Promise.race([bad.exited, sleep(10000).then(() => 'running')]);
+    const code = await Promise.race([bad.exited, delay(10000, 'running', { ref: false })]);
     if (code === 'running') await kill(bad);
     assert.equal(code, 1, `${name}=0: worker must exit with code 1, got ${code}`);
     assert.match(bad.output(), new RegExp(`${name} must be an integer >= 1, got "0"`));
@@ -112,7 +113,7 @@ test('worker refuses to start with a zero BATCH_SIZE, POLL_INTERVAL_MS, WORKER_S
 // Guards: the rate-limit pause must fit in idle_session_timeout (60 s), or the server ends the session mid-turn.
 test('worker refuses to start when BATCH_SIZE / BULK_ROWS_PER_SEC is 60 s or more', async () => {
   const bad = startWorker({ BATCH_SIZE: '500', BULK_ROWS_PER_SEC: '5' });
-  const code = await Promise.race([bad.exited, sleep(10000).then(() => 'running')]);
+  const code = await Promise.race([bad.exited, delay(10000, 'running', { ref: false })]);
   if (code === 'running') await kill(bad);
   assert.equal(code, 1, `worker must exit with code 1, got ${code}`);
   assert.match(bad.output(), /BATCH_SIZE \/ BULK_ROWS_PER_SEC must be under 60 s .*got 500 \/ 5/);

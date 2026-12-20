@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { after, before, test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { Client, Pool } from 'pg';
 import { runMigrations } from '../scripts/migrate';
 import { createWorkspace, prepareDatabase, TEST_DATABASE_URL } from './helpers/db';
 import { Api, expectStatus } from './helpers/http';
-import { killAll, sleep, startApi } from './helpers/procs';
+import { killAll, startApi } from './helpers/procs';
 
 let pool: Pool;
 let api: Api;
@@ -92,7 +93,7 @@ test('a job lock on id 727274 does not block migrate, and the migrate lock is no
   await locker.query('SELECT pg_advisory_lock(727274::bigint)');
   try {
     const run = runMigrations(TEST_DATABASE_URL);
-    const r = await Promise.race([run.then(() => 'done'), sleep(5000).then(() => 'blocked')]);
+    const r = await Promise.race([run.then(() => 'done'), delay(5000, 'blocked', { ref: false })]);
     assert.equal(r, 'done', 'runMigrations must not wait for a job lock');
   } finally {
     await locker.query('SELECT pg_advisory_unlock(727274::bigint)');
