@@ -2,9 +2,10 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { after, before, test } from 'node:test';
 import { Client, Pool } from 'pg';
+import { runMigrations } from '../scripts/migrate';
 import { createWorkspace, prepareDatabase, TEST_DATABASE_URL } from './helpers/db';
 import { Api, expectStatus } from './helpers/http';
-import { killAll, startApi } from './helpers/procs';
+import { killAll, sleep, startApi } from './helpers/procs';
 
 let pool: Pool;
 let api: Api;
@@ -83,4 +84,30 @@ test('health: a newly started job is not slow; a job that stops moving is slow, 
   );
   assert.equal(await healthOf('stuck', [[70, 0], [70, 0], [61, 500]]), 'stuck', 'no commit for 61 s');
   assert.equal(await healthOf('no-lock', [[3, 0], [3, 0]], false), 'waiting_for_worker', 'no worker holds the lock');
+});
+
+// Guards: the migrator's advisory lock uses the two-int keyspace. A job lock on id 727274 (a bigint key) must not
+// block a migration, and the migrator's lock must not look like a job lock to health (objsubid 2, not 1).
+test('a job lock on id 727274 does not block migrate, and the migrate lock is not a job lock', async () => {
+  await locker.query('SELECT pg_advisory_lock(727274::bigint)');
+  try {
+    const run = runMigrations(TEST_DATABASE_URL);
+    const r = await Promise.race([run.then(() => 'done'), sleep(5000).then(() => 'blocked')]);
+    assert.equal(r, 'done', 'runMigrations must not wait for a job lock');
+  } finally {
+    await locker.query('SELECT pg_advisory_unlock(727274::bigint)');
+  }
+  const holder = new Client({ connectionString: TEST_DATABASE_URL });
+  await holder.connect();
+  try {
+    await holder.query('SELECT pg_advisory_lock(727274, 1)');
+    const asJob = await pool.query(
+      `SELECT count(*)::int AS n FROM pg_locks
+       WHERE locktype = 'advisory' AND granted AND objsubid = 1
+         AND classid = (727274::bigint >> 32)::oid AND objid = (727274::bigint & 4294967295)::oid`,
+    );
+    assert.equal(asJob.rows[0].n, 0, 'the migrate lock must not match job 727274 in the health query');
+  } finally {
+    await holder.end();
+  }
 });

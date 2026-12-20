@@ -12,8 +12,9 @@ export async function runMigrations(databaseUrl: string = config.databaseUrl): P
   await client.connect();
   const applied: string[] = [];
   try {
-    // One migrator at a time (api and worker containers may start together).
-    await client.query('SELECT pg_advisory_lock(727274)');
+    // One migrator at a time (api and worker containers may start together). The two-int key is a keyspace of
+    // its own: job locks use one bigint key (the job id), so they can never collide.
+    await client.query('SELECT pg_advisory_lock(727274, 1)');
     await client.query(
       'CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())',
     );

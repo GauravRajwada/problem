@@ -1,7 +1,8 @@
 import { Client } from 'pg';
 import { config } from '../src/config/config';
 
-const SEED_LOCK_KEY = 727275;
+// Two-int key, apart from the job locks' bigint keys; (727274, 1) is the migrator's.
+const SEED_LOCK_KEY = [727274, 2];
 const DAYS_BACK = 548;
 const USERS = 50;
 
@@ -100,7 +101,7 @@ async function main(): Promise<void> {
   const client = new Client({ connectionString: config.databaseUrl, application_name: 'seed' });
   await client.connect();
   try {
-    await client.query('SELECT pg_advisory_lock($1)', [SEED_LOCK_KEY]);
+    await client.query('SELECT pg_advisory_lock($1::int, $2::int)', SEED_LOCK_KEY);
     const started = Date.now();
     const created: string[] = [];
     for (const spec of wanted) {

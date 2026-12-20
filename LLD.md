@@ -608,6 +608,8 @@ SELECT EXISTS (
 );
 ```
 
+**As built:** the migrator and the seed script lock with the two-int form, `pg_advisory_lock(727274, 1)` and `(727274, 2)`. Those appear with `objsubid = 2`, so they never match a job's bigint key above, and a job lock never blocks a migration (`test/health.test.ts`).
+
 The rules are checked in this order. The first match wins, so every job gets exactly one value.
 
 | Order | `health` | Rule |
