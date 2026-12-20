@@ -302,3 +302,182 @@ Observation (not counted as a failure): F-02d — for up to ~1.7 s after a SIGKI
 | 4 Concurrency | 18 | 18 | 0 |
 | 5 Failure and retry | 22 | 19 | 3 |
 | **All** | **204** | **199** | **5** (4 distinct defects) |
+
+---
+
+# Round 2 (re-test after fixes)
+
+Tester: QA agent, fresh context. Read `problem.pdf`, `LLD.md`, `DESIGN.md`, the code, and Round 1 above; no other report.
+Scripts and raw output: `/Users/gaurav/.claude/jobs/5ea64245/tmp/qa-acc2/` (`qa.py` = Round 1 harness with project `bsmacc2`, snapshot of new deals, kill/start helpers; `r2_fail.py`, `r2_outage.py`, `r2_pause.py`, `r2_reg.py`, `r2_C6b.py`; `*.out`, `suite-1..5.out`).
+
+## Environment
+
+| Item | Value |
+|---|---|
+| Commit | `d11e3e1` (fixes `30b432b`, `a26aec0`, `7afef48`, `d740e82`) |
+| Stack | `docker compose -p bsmacc2 up -d --build` → exit 0; Docker server 29.10.2 |
+| Bundled test container | `bsmacc2-test-1` exit 0: `tests 21 / pass 21 / fail 0`, duration_ms 18802.5 |
+| Data | small seed (37,500 deals) + per-scenario workspaces made by SQL (12 stages each, 50 … 50,001 deals) |
+| Settings | defaults (BATCH_SIZE 500, SLICE_BATCHES 20, WORKER_SLOTS 4, BULK_ROWS_PER_SEC 2000, MAX_JOB_ITEMS 50000, MAX_ATTEMPTS 5) unless the row says otherwise |
+| Audit | same `qa_job_writes` trigger and `qa_status_snap` baseline as Round 1; every new workspace's deals added to the baseline at creation |
+
+## A. Round 1 failures, re-run with the original reproduction
+
+| ID | R1 ID | Scenario | Expected | Actual | Result |
+|---|---|---|---|---|---|
+| R2-F5a | F-06a | `docker compose -p bsmacc2 restart db` at 30 % (12,000 / 40,000) of a running job, no manual action | job completes, invariants hold | completed 40000/40000, skipped 0, pending 0, opp_hist 40000, job_hist 92 = writes 92, attempts 0, problems [] | PASS |
+| R2-F5b | F-06b | API and worker across the same restart | both stay up, /health back to 200 | api and worker `running restarts=0`, same `StartedAt` before and after; /health 503 once at t+0.0 s, 200 from t+0.5 s to t+20 s (40 samples, 2–20 ms each); GET /stages 200 | PASS |
+| R2-F4 | F-02c | 7 SIGKILLs of the worker (`docker kill -s KILL`), each after committed progress, new worker after each | job completes | kills at 2,000 / 5,000 / 8,000 / 11,500 / 14,500 / 18,000 / 21,000 of 40,000; `attempts` read 0 after every kill, max `attempts` in job_history 1; final completed 40000, job_hist 94 = writes 94, problems [] | PASS |
+| R2-F1a | G2-07 | created_from = created_to = `10:00:00.123Z`; deals at .122999 / .123 / .123456 / .123999 / .124 | t_exact, t_micro, t_edge | `['t_edge','t_exact','t_micro']`, total 3, problems [] | PASS |
+| R2-F1b | G2-07 | created_to `.123Z` only | .122999, .123, .123456, .123999 | 4 selected, as expected | PASS |
+| R2-F1c | — | created_from `.124Z` | t_after | `['t_after']` | PASS |
+| R2-F1d | — | created_to `.122Z` (API shows t_before .122999 as `.122Z`) | t_before | `['t_before']` | PASS |
+| R2-F1f | — | created_to `.121Z` | none | total 0 | PASS |
+| R2-F1e | — | from = to = same instant written `15:30:00.123+05:30` | 3 deals as F1a | same 3 | PASS |
+| R2-F2a/b/c | G3-53 | POST /opportunities name `"a\u0000b"`, `"\u0000"`, `"ok\u0000"` | 400 | 400 VALIDATION_FAILED ×3, no row stored (deal count 0 → 1, the 1 is F2d) | PASS |
+| R2-F2d | — | name with `\u0001` (allowed) | 201 | 201 | PASS |
+| R2-F2e..h | — | NUL inside job filter status / value_min / created_from / a key | 400 | 400 VALIDATION_FAILED ×4 | PASS |
+| R2-F3 | F-03 (kept) | batch never commits: `BEFORE UPDATE` trigger on `opportunities` that RAISEs for that workspace only (dropped afterwards, `pg_trigger` count 0) | failed `attempts_exceeded: 5`, 0 moved | failed `attempts_exceeded: 5` after 17.5 s; job_history attempts `0,1,1,0(selection),1,2,3,4,5,6,failed 6`; completed 0, pending 300, opp_hist 0, problems [] | PASS |
+
+The poison guard still works: a committed selection resets `attempts` to 0 once, then 6 claims without a committed batch fail the job. Worker log: `claim … attempts 6` → `job_failed remark attempts_exceeded`, each earlier claim followed by `job_error "qa poison" code P0001`.
+
+DB restart worker log (raw): `listener_error "terminating connection due to administrator command" retry_in_ms 1000`, `job_error slot 0 job 9 "Client has encountered a connection error and is not queryable"`, `connect_error` ×1, `pg_connection_error` ×8, then `listener_ready` and the job finishes. API log: 2 × `pg_connection_error pool bulk-api … administrator command`, no crash.
+
+## B. API during a 10 s database outage (`docker compose -p bsmacc2 stop db`, then `start db`)
+
+A 20,000-deal job was running (20 % done). Each call was repeated about once a second for 10 s (10 rounds).
+
+| Call | Before | During outage (all 10 rounds) | Latency during | After `start db` |
+|---|---|---|---|---|
+| GET /health | 200 | 503 `INTERNAL_ERROR` | 5–19 ms | 200 (first 200 0.29 s after start) |
+| GET /jobs | 200 | 500 `INTERNAL_ERROR` | 4–11 ms | 200 |
+| POST /opportunities | 201 | 500 `INTERNAL_ERROR` | 5–8 ms | 201 |
+| GET /jobs/:ref | 200 | 500 `INTERNAL_ERROR` | 4–7 ms | 200 |
+| POST /jobs | 202 | 500 `INTERNAL_ERROR` (no job row written) | 3–8 ms | 200 (job from the "before" call still active) |
+
+API log during outage: `Error: getaddrinfo ENOTFOUND db`. After: api and worker `running restarts=0`; the running job completed 20000/20000, job_hist 48 = writes 48, problems [].
+
+Judgement:
+- Acceptable. No hang (every call answered within 19 ms), no crash (RestartCount 0 for both), recovers by itself (200 within 0.29 s of the database coming back; the job finished with no action).
+- 500 vs 503 is not a defect against the LLD. LLD 4.1 lists only 4xx codes and 4.2 lists only success and 4xx responses per endpoint; it does not define behaviour when the database is down, so a generic `500 INTERNAL_ERROR` breaks no stated rule. 503 would be the better HTTP signal ("temporary, retry"), and `/health` already uses 503. The one small inconsistency: `/health` sends 503 with code `INTERNAL_ERROR`. Retrying a 500 on `POST /jobs` with the same Idempotency-Key is safe (no row was written). Rating: improvement, not a failure.
+- Extra observation (not a failure, LLD sets no timeout): with the database **paused** (`docker compose pause db`: host resolves, nothing answers) for 10 s, GET /health, GET /jobs and POST /opportunities each waited 10.1 s and then succeeded after unpause. The API pool has no `connectionTimeoutMillis` and no `statement_timeout`, so a database that hangs (rather than disappears) makes requests wait as long as it hangs.
+
+## C. Flakiness: `docker compose -p bsmacc2 run --rm test` ×5
+
+| Run | Exit | Result | Duration |
+|---|---|---|---|
+| 1 | 0 | 21 / 21 pass | 19528 ms |
+| 2 | 0 | 21 / 21 pass | 18411 ms |
+| 3 | 0 | 21 / 21 pass | 18292 ms |
+| 4 | 0 | 21 / 21 pass | 18420 ms |
+| 5 | 0 | 21 / 21 pass | 18316 ms |
+
+Plus the `up` run: 21 / 21. 6 of 6 runs green, no random failure, so no race to classify. The 21 tests include the 3 new ones: NUL name 400, created_to covers its millisecond, SIGKILL more than MAX_ATTEMPTS times after committed batches.
+
+## D. Regression by group
+
+All job rows were checked with the Round 1 `inv()` query: completed + skipped = total = count(job_items), no pending when completed, counters = item counts, exactly 1 opportunity_history row per completed item and none for others, completed deals in target, no history row outside the snapshot, history status = deal status, job_history count = jobs writes, last job_history row = jobs row. `problems=[]` below means all held.
+
+### Happy paths (5 / 5 PASS), 1 worker
+
+| ID | Scenario | Expected | Actual | Result |
+|---|---|---|---|---|
+| R2-H1 | filter stage_id only (2,000 deals over 3 stages, 4 statuses) | items = SQL | 666/666, job_hist 7 = writes 7, set_equal, problems [] | PASS |
+| R2-H2 | status won + created_by 3 | items = SQL | 99/99, problems [] | PASS |
+| R2-H3 | stage + value ["3000","12000.50"] + created_from | items = SQL | 221/221, problems [] | PASS |
+| R2-H4 | 0 matches | completed, 0 | completed total 0, job_hist 4 = writes 4 | PASS |
+| R2-H5 | GET /jobs | 4 jobs | 200, 4 items | PASS |
+
+### Boundaries (7 / 7 PASS), 1 worker
+
+| ID | Scenario | Expected | Actual | Result |
+|---|---|---|---|---|
+| R2-B1 | 1,000 items = 2 × BATCH_SIZE | completed 1000 | 1000/1000, job_hist 7 = writes 7, problems [] | PASS |
+| R2-B2 | 1,001 items | completed 1001 | 1001/1001, problems [] | PASS |
+| R2-B3 | value_min "7770" = value_max "7770.00" | 1 deal | total 1, completed 1 | PASS |
+| R2-B4 | 50,001 matches (cap + 1) | failed `too_many_matches: more than 50000`, 0 items, 0 moves | exactly that | PASS |
+| R2-B5 | exactly 50,000 matches | completed 50000 | 50000/50000, job_hist 115 = writes 115, set_equal, problems [] | PASS |
+| R2-B6 | list limit 0 / 1 / 200 / 201 | 400 / 200 / 200 / 400 | `[400, 200, 200, 400]` | PASS |
+| R2-B7 | 50,000 deals, limit 200: page 250, page 251 | 200 items has_next false; empty | 200, has_next False; 0 | PASS |
+
+### Invalid input (14 / 14 PASS)
+
+| ID | Scenario | Expected | Actual | Result |
+|---|---|---|---|---|
+| R2-I1 | POST /jobs without X-Workspace-Id | 400 MISSING_WORKSPACE_HEADER | same | PASS |
+| R2-I2 | no Idempotency-Key | 400 MISSING_IDEMPOTENCY_KEY | same | PASS |
+| R2-I3 | inactive target | 422 STAGE_INACTIVE | same | PASS |
+| R2-I4 | target from another workspace | 422 STAGE_NOT_IN_WORKSPACE | same | PASS |
+| R2-I5 | filter.stage_id = target | 400 VALIDATION_FAILED | same | PASS |
+| R2-I6 | value_min "1000.001" | 400 | 400 VALIDATION_FAILED | PASS |
+| R2-I7 | created_from without offset | 400 | 400 VALIDATION_FAILED | PASS |
+| R2-I8 | unknown filter field | 400 | 400 VALIDATION_FAILED | PASS |
+| R2-I9 | malformed JSON | 400 | 400 VALIDATION_FAILED | PASS |
+| R2-I10 | X-User-Id "abc" | 400 | 400 VALIDATION_FAILED | PASS |
+| R2-I11 | PUT stage of another workspace's deal | 404 NOT_FOUND | same | PASS |
+| R2-I12 | name 201 chars | 400 | 400 VALIDATION_FAILED | PASS |
+| R2-I13 | GET another workspace's job / items | 404 / 404 | 404 / 404 | PASS |
+| R2-I14 | rejected POSTs write no job | 0 jobs | 0 | PASS |
+
+### Concurrency (6 / 6 PASS), 2 worker containers (`--scale worker=2`)
+
+| ID | Scenario | Expected | Actual | Result |
+|---|---|---|---|---|
+| R2-C1 | same key ×20 in parallel (workers stopped) | 1×202, 19×200, 1 ref | `{202: 1, 200: 19}`, refs 1 | PASS |
+| R2-C2 | different keys, same filter ×20 | 1×202, 19×200, 1 ref | `{202: 1, 200: 19}`, refs 1 | PASS |
+| R2-C3 | those 2 queued jobs in one workspace, then 2 workers started | both completed, FIFO | 2000/2000 and 1001/1001, problems [] | PASS |
+| R2-C4 | BULK_ROWS_PER_SEC 300, BATCH 50, 2 workers; person moves 5 pending deals to another stage and 5 into the target | 5 `stage_changed`, 5 `already_in_target`, person's stage kept | PUT `{200: 10}`; exactly 5 + 5 with stage kept; 2990 + 10 = 3000, job_hist 71 = writes 71, problems [] | PASS |
+| R2-C5 | 4 workspaces (8,000 / 5,000 / 3,000 / 12,000) at once, SLICE_BATCHES 2, BATCH 200, 2 workers × 4 slots | all completed | all 4 completed in 6.7 s, problems [] | PASS |
+| R2-C6 | same 4-job shape, 2 workers × 1 slot (`WORKER_SLOTS=1`) | all completed, 0 duplicate (job, deal) history rows, both containers work | completed in 5.4 s, dup 0; claims worker-1 `{68: 9, 70: 6, 69: 4, 71: 23}`, worker-2 `{69: 9, 71: 8, 70: 2, 68: 12}`; all 4 jobs claimed by both | PASS |
+
+Observation for R2-C5: with 4 slots per container and 4 jobs, worker-2 logged 0 claims in the 6.7 s run. Worker-1's slots claim again right after a slice ends, while worker-2's idle slots wait for NOTIFY or the 5 s poll and then find every job locked. This is correct (no double work, all done) but means a second container adds nothing until jobs outnumber the first container's slots. R2-C6 shows both share work when slots are fewer than jobs.
+
+### Failure and retry (3 / 3 PASS here, plus R2-F3 / R2-F4 / R2-F5 above), 2 worker containers
+
+| ID | Scenario | Expected | Actual | Result |
+|---|---|---|---|---|
+| R2-R1 | SIGKILL both workers at 40 % of a 30,000 job, start again | at kill: counter = non-pending items = history rows; completes | at kill `in_progress 12000 / 12000 / 12000`; final 30000/30000, job_hist 70 = writes 70, problems [] | PASS |
+| R2-R2 | replay same key after completion | 200, same ref, completed | 200, same ref, completed | PASS |
+| R2-R3 | `docker compose stop worker` (SIGTERM) at 30 %, start again | attempts 0, counters = items at stop; completes | stop 0.2 s; at stop `in_progress attempts 0, 9500 = 9500`; final 30000/30000, job_hist 71 = writes 71, problems [] | PASS |
+
+Note R2-R1: after `docker kill`, both containers stayed `exited restarts=0`. Docker does not apply `restart: unless-stopped` to a container stopped by an explicit `docker kill`, so this is expected; the restart policy matters for crashes, not for this test.
+
+## Global sweep (whole `bulk` database at the end of Round 2)
+
+```
+jobs by status: completed=32, failed=2
+completed jobs with completed+skipped<>total or total<>count(items) or pending>0: 0
+jobs whose counters <> item status counts: 0
+completed items without exactly 1 job history row: 0
+job history rows for non-completed items: 0
+job history rows outside the job snapshot: 0
+job history rows with stage <> job target: 0
+job_history rows / jobs writes: 1276 / 1276
+jobs whose job_history count <> writes: 0
+deal status changed vs baseline: 0
+job-moved history rows total: 274996
+qa_poison trigger present: 0
+```
+
+The 2 failed jobs are R2-B4 (`too_many_matches`) and R2-F3 (`attempts_exceeded`), both expected. "Completed deals in target" was checked per job right after each job; it is not in the global sweep because the harness moved deals back with direct `UPDATE`s between some runs (R2-F1, R2-B, R2-R), which would show as false hits.
+
+## Round 2 totals
+
+| Group | Rows | PASS | FAIL |
+|---|---|---|---|
+| A Round 1 failures re-run (+ poison guard) | 18 | 18 | 0 |
+| Happy paths | 5 | 5 | 0 |
+| Boundaries | 7 | 7 | 0 |
+| Invalid input | 14 | 14 | 0 |
+| Concurrency | 6 | 6 | 0 |
+| Failure and retry | 3 | 3 | 0 |
+| **All** | **53** | **53** | **0** |
+
+All 4 Round 1 defects are fixed: DB restart (F-06a/b), attempts after progress (F-02c), created_to milliseconds (G2-07), NUL name (G3-53). Suite: 6 / 6 runs green.
+
+Open observations, none a contract failure:
+1. DB down → data endpoints return `500 INTERNAL_ERROR`; `503` would be clearer. `/health` returns 503 but with code `INTERNAL_ERROR`.
+2. A hung (paused) database makes API calls wait as long as it hangs; no pool connect timeout or statement timeout in the API.
+3. A second worker container with 4 slots may do no work when jobs ≤ the first container's slots (R2-C5); correct, but no load spreading.
+
+Teardown: `docker compose -p bsmacc2 down -v`.
