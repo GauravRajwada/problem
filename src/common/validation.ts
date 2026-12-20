@@ -47,7 +47,9 @@ export function parseIsoWithOffset(value: unknown): number | null {
   if (Number(h) > 23 || Number(mi) > 59 || Number(s) > 59) return null;
   if (oh !== undefined && (Number(oh) > 14 || Number(om) > 59)) return null;
   const ms = Date.parse(value);
-  return Number.isNaN(ms) ? null : ms;
+  // An offset can push the UTC instant past year 9999, which PostgreSQL timestamptz rejects.
+  if (Number.isNaN(ms) || new Date(ms).getUTCFullYear() > 9999) return null;
+  return ms;
 }
 
 export function assertObject(body: unknown, field: string): Record<string, unknown> {

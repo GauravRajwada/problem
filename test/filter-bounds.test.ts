@@ -47,3 +47,16 @@ test('created_to "X.123Z" selects a deal created at X.123456; X.124 and X.122999
   ]);
   assert.deepEqual(items.rows.map((r) => r.opportunity_id), [byName.get('t_micro')]);
 });
+
+// Guards: a date is checked as a UTC instant; an offset that pushes it past year 9999 is a 400, not a 500.
+test('created_to / created_from past year 9999 in UTC is 400 VALIDATION_FAILED', async () => {
+  const ws = await createWorkspace(pool, 'filter-year-overflow');
+  for (const field of ['created_to', 'created_from']) {
+    const r = await api.submitJob(ws.ref, { [field]: '9999-12-31T23:00:00-14:00', created_by: 999999 }, ws.stages[2]);
+    expectStatus(r, 400, `${field} past year 9999 UTC`);
+    assert.equal(r.body.error.code, 'VALIDATION_FAILED');
+    assert.equal(r.body.error.details[0].field, `filter.${field}`);
+  }
+  const last = await api.submitJob(ws.ref, { created_to: '9999-12-31T23:59:59.999Z', created_by: 999999 }, ws.stages[2]);
+  expectStatus(last, 202, 'last millisecond of year 9999 UTC');
+});
