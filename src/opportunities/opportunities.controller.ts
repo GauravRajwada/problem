@@ -24,8 +24,9 @@ export class OpportunitiesController {
     const b = assertObject(body, 'body');
     rejectUnknownFields(b, ['name', 'value']);
     const name = typeof b.name === 'string' ? b.name.trim() : '';
-    if (name === '' || name.length > NAME_MAX) {
-      throw ApiError.validation(`name must be a non-empty string of at most ${NAME_MAX} characters`, [
+    // PostgreSQL text cannot hold NUL.
+    if (name === '' || name.length > NAME_MAX || name.includes('\u0000')) {
+      throw ApiError.validation(`name must be a non-empty string of at most ${NAME_MAX} characters, without NUL`, [
         { field: 'name', issue: 'invalid' },
       ]);
     }
