@@ -1,0 +1,7 @@
+node_modules/
+dist/
+problem.pdf
+prompt-goal.md
+.env
+*.log
+coverage/
