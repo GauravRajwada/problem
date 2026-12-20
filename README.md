@@ -342,6 +342,7 @@ From the QA and performance reports. None breaks the job's correctness; every QA
 | Body over 100 KB | `413` with code `VALIDATION_FAILED` and message `bad request` | code-review 15 |
 | `GET /jobs/{id}` reads `pg_locks` | Heavy status polling adds lock-manager contention across the database. A heartbeat column would avoid it, but changes the data model | code-review 17 |
 | Same key retried after an active-job answer | Creates a new job once that job completes (DESIGN section 2) | code-review 5 |
+| Selection blocked by a row lock shows `queued` | The blocked selection rolls back and the job stays `created`, so health is `queued`, not `stuck`, for as long as an outside session holds a lock on a matching deal. Other workspaces keep running | 07 round 2 N-01 |
 | Job list for an old, busy workspace | With most of its jobs at the lowest ids, the planner can still walk `jobs_pkey` (estimate assumes ids spread evenly); index 003 fixes empty and small workspaces | fixes-code-review 11 |
 
 ## Repository layout
