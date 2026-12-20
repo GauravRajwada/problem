@@ -1,0 +1,58 @@
+import { Pool } from 'pg';
+import { config } from '../config/config';
+
+export type JobHealth = 'done' | 'failed' | 'queued' | 'waiting_for_worker' | 'stuck' | 'slow' | 'progressing';
+
+const LOCK_HELD_SQL = `
+  SELECT EXISTS (
+    SELECT 1 FROM pg_locks
+    WHERE locktype = 'advisory'
+      AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+      AND classid  = ($1::bigint >> 32)::oid
+      AND objid    = ($1::bigint & 4294967295)::oid
+      AND objsubid = 1
+      AND granted
+  ) AS held`;
+
+// Newest in_progress history row at least the window old; else the oldest in_progress row.
+const RATE_BASE_SQL = `
+  SELECT processed, extract(epoch FROM now() - created_at)::float8 AS secs
+  FROM (
+    (SELECT total_items_completed + total_items_skipped AS processed, created_at, 1 AS pref
+     FROM job_history
+     WHERE job_id = $1 AND status = 'in_progress' AND created_at <= now() - make_interval(secs => $2)
+     ORDER BY created_at DESC, id DESC LIMIT 1)
+    UNION ALL
+    (SELECT total_items_completed + total_items_skipped, created_at, 2
+     FROM job_history
+     WHERE job_id = $1 AND status = 'in_progress'
+     ORDER BY id LIMIT 1)
+  ) base
+  ORDER BY pref LIMIT 1`;
+
+export interface HealthInput {
+  id: number;
+  status: string;
+  idle_sec: number;
+  total_items_completed: number;
+  total_items_skipped: number;
+}
+
+/** LLD section 6: first matching rule wins. */
+export async function jobHealth(pool: Pool, job: HealthInput): Promise<JobHealth> {
+  if (job.status === 'completed') return 'done';
+  if (job.status === 'failed') return 'failed';
+  if (job.status === 'created') return 'queued';
+
+  const lock = await pool.query<{ held: boolean }>(LOCK_HELD_SQL, [job.id]);
+  if (!lock.rows[0].held) return 'waiting_for_worker';
+  if (job.idle_sec > config.stuckAfterSec) return 'stuck';
+
+  const base = await pool.query<{ processed: number; secs: number }>(RATE_BASE_SQL, [job.id, config.rateWindowSec]);
+  if (base.rows.length > 0 && base.rows[0].secs > 0) {
+    const processedNow = job.total_items_completed + job.total_items_skipped;
+    const rate = (processedNow - base.rows[0].processed) / base.rows[0].secs;
+    if (rate < config.slowBelowRowsPerSec) return 'slow';
+  }
+  return 'progressing';
+}
