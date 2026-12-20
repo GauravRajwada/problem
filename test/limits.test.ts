@@ -118,3 +118,18 @@ test('worker refuses to start when BATCH_SIZE / BULK_ROWS_PER_SEC is 60 s or mor
   assert.equal(code, 1, `worker must exit with code 1, got ${code}`);
   assert.match(bad.output(), /BATCH_SIZE \/ BULK_ROWS_PER_SEC must be under 60 s .*got 500 \/ 5/);
 });
+
+// Guards: worker-only settings are read only by the worker (src/config/worker-config.ts). A bad one must not
+// stop the API.
+test('a bad worker-only setting does not stop the API', async () => {
+  const envs: Record<string, string>[] = [
+    { BATCH_SIZE: '0', WORKER_SLOTS: '0', POLL_INTERVAL_MS: 'abc', MAX_ATTEMPTS: '0', MAX_JOB_ITEMS: '0' },
+    { BATCH_SIZE: '500', BULK_ROWS_PER_SEC: '5' },
+  ];
+  for (const env of envs) {
+    const started = await startApi(env);
+    const r = await fetch(`${started.base}/health`);
+    assert.equal(r.status, 200, `api with ${JSON.stringify(env)} must serve /health`);
+    await kill(started.proc);
+  }
+});

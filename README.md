@@ -243,7 +243,7 @@ Environment variables. Compose passes the ones marked "compose" from your shell,
 
 The 10 s before a rate is judged is a constant (`min(10, RATE_WINDOW_SEC)`), not a setting.
 
-Every setting must be an integer ≥ 0 (≥ 1 where marked). Otherwise the process exits at start with a message naming the setting.
+Every setting must be an integer ≥ 0 (≥ 1 where marked). Otherwise the process that reads it (the "Read by" column) exits at start with a message naming the setting; a bad worker setting does not stop the API, and a bad API setting does not stop the worker.
 
 ## Design decisions (short)
 

@@ -1,5 +1,5 @@
 import { Pool } from 'pg';
-import { config } from '../config/config';
+import { apiConfig } from '../config/api-config';
 
 export type JobHealth = 'done' | 'failed' | 'queued' | 'waiting_for_worker' | 'stuck' | 'slow' | 'progressing';
 
@@ -53,7 +53,7 @@ const IDLE_SQL = `
   ORDER BY job_id, id LIMIT 1`;
 
 // A rate over a shorter span is noise (one batch more or less), so it is not judged yet.
-const MIN_RATE_SPAN_SEC = Math.min(10, config.rateWindowSec);
+const MIN_RATE_SPAN_SEC = Math.min(10, apiConfig.rateWindowSec);
 
 export interface HealthInput {
   id: number;
@@ -72,12 +72,12 @@ export async function jobHealth(pool: Pool, job: HealthInput): Promise<JobHealth
   if (!lock.rows[0].held) return 'waiting_for_worker';
   const processedNow = job.total_items_completed + job.total_items_skipped;
   const idle = await pool.query<{ secs: number }>(IDLE_SQL, [job.id, processedNow]);
-  if (idle.rows.length > 0 && idle.rows[0].secs > config.stuckAfterSec) return 'stuck';
+  if (idle.rows.length > 0 && idle.rows[0].secs > apiConfig.stuckAfterSec) return 'stuck';
 
-  const base = await pool.query<{ processed: number; secs: number }>(RATE_BASE_SQL, [job.id, config.rateWindowSec]);
+  const base = await pool.query<{ processed: number; secs: number }>(RATE_BASE_SQL, [job.id, apiConfig.rateWindowSec]);
   if (base.rows.length > 0 && base.rows[0].secs >= MIN_RATE_SPAN_SEC && base.rows[0].secs > 0) {
     const rate = (processedNow - base.rows[0].processed) / base.rows[0].secs;
-    if (rate < config.slowBelowRowsPerSec) return 'slow';
+    if (rate < apiConfig.slowBelowRowsPerSec) return 'slow';
   }
   return 'progressing';
 }

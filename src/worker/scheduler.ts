@@ -1,7 +1,8 @@
 import { BeforeApplicationShutdown, Inject, Injectable, OnApplicationBootstrap } from '@nestjs/common';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { DatabaseError, Pool, PoolClient } from 'pg';
-import { config, IDLE_SESSION_TIMEOUT_SEC } from '../config/config';
+import { config } from '../config/config';
+import { IDLE_SESSION_TIMEOUT_SEC, workerConfig } from '../config/worker-config';
 import { BatchJob, processBatch } from './batch';
 import { updateJob } from './job-write';
 import { JobsListener } from './listener';
@@ -48,21 +49,21 @@ export class WorkerService implements OnApplicationBootstrap, BeforeApplicationS
   private slots: Promise<void>[] = [];
   private pollTimer: NodeJS.Timeout | null = null;
   private readonly configured = new WeakSet<PoolClient>();
-  private readonly buckets = new TokenBuckets(config.bulkRowsPerSec, Math.max(config.bulkRowsPerSec, config.batchSize));
+  private readonly buckets = new TokenBuckets(workerConfig.bulkRowsPerSec, Math.max(workerConfig.bulkRowsPerSec, workerConfig.batchSize));
   private readonly listener = new JobsListener(config.databaseUrl, () => this.wake());
 
   constructor(@Inject(WORKER_POOL) private readonly pool: Pool) {}
 
   onApplicationBootstrap(): void {
     void this.listener.start();
-    this.pollTimer = setInterval(() => this.wake(), config.pollIntervalMs);
-    for (let slot = 0; slot < config.workerSlots; slot++) this.slots.push(this.slotLoop(slot));
+    this.pollTimer = setInterval(() => this.wake(), workerConfig.pollIntervalMs);
+    for (let slot = 0; slot < workerConfig.workerSlots; slot++) this.slots.push(this.slotLoop(slot));
     log('worker_started', {
-      slots: config.workerSlots,
-      batch_size: config.batchSize,
-      slice_batches: config.sliceBatches,
-      bulk_rows_per_sec: config.bulkRowsPerSec,
-      poll_interval_ms: config.pollIntervalMs,
+      slots: workerConfig.workerSlots,
+      batch_size: workerConfig.batchSize,
+      slice_batches: workerConfig.sliceBatches,
+      bulk_rows_per_sec: workerConfig.bulkRowsPerSec,
+      poll_interval_ms: workerConfig.pollIntervalMs,
     });
   }
 
@@ -155,7 +156,7 @@ export class WorkerService implements OnApplicationBootstrap, BeforeApplicationS
 
     await client.query('BEGIN');
     let claimed = await updateJob(client, id, 'attempts = attempts + 1');
-    if (claimed && claimed.attempts > config.maxAttempts) {
+    if (claimed && claimed.attempts > workerConfig.maxAttempts) {
       claimed = await updateJob(client, id, `status = 'failed', remark = $2`, [
         `attempts_exceeded: ${claimed.attempts - 1}`,
       ]);
@@ -173,7 +174,7 @@ export class WorkerService implements OnApplicationBootstrap, BeforeApplicationS
       const started = Date.now();
       let result;
       try {
-        result = await runSelection(client, id, config.maxJobItems, config.lockTimeoutMs);
+        result = await runSelection(client, id, workerConfig.maxJobItems, workerConfig.lockTimeoutMs);
       } catch (err) {
         if (!isLockConflict(err)) throw err;
         // Same as a batch's lock wait: nothing was selected; give the slot away without using up an attempt.
@@ -197,27 +198,27 @@ export class WorkerService implements OnApplicationBootstrap, BeforeApplicationS
   }
 
   private async runSlice(client: PoolClient, slot: number, job: BatchJob, turn: { error?: Error }): Promise<void> {
-    const sliceBatches = Math.max(1, config.sliceBatches);
+    const sliceBatches = Math.max(1, workerConfig.sliceBatches);
     const started = Date.now();
     let batches = 0;
     let completed = 0;
     let skipped = 0;
     let lockConflicts = 0;
     while (batches < sliceBatches && !this.stopping && lockConflicts < LOCK_CONFLICTS_PER_TURN) {
-      const waitMs = this.buckets.take(job.id, config.batchSize);
+      const waitMs = this.buckets.take(job.id, workerConfig.batchSize);
       if (waitMs > 0) {
         await this.pause(waitMs);
         if (this.stopping) break;
       }
       let result;
       try {
-        result = await processBatch(client, job, config.batchSize, config.lockTimeoutMs);
+        result = await processBatch(client, job, workerConfig.batchSize, workerConfig.lockTimeoutMs);
       } catch (err) {
         if (!isLockConflict(err)) throw err;
         turn.error = err as Error;
         lockConflicts++;
         log('batch_lock_retry', { slot, job_id: job.id, code: (err as DatabaseError).code, in_a_row: lockConflicts });
-        if (lockConflicts < LOCK_CONFLICTS_PER_TURN) await this.pause(config.lockRetryDelayMs);
+        if (lockConflicts < LOCK_CONFLICTS_PER_TURN) await this.pause(workerConfig.lockRetryDelayMs);
         continue;
       }
       lockConflicts = 0;
