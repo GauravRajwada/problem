@@ -49,7 +49,7 @@ In order, this:
 
 `api` and `worker` keep running, so the attached `docker compose up` does not return by itself; stop it with Ctrl+C. `migrate`, `seed` and `test` exit. `up` builds the image only when it does not exist yet; after a code change use `docker compose up --build`.
 
-**Test result.** The `test` container's exit code is the result (0 = all passed). The suite has 21 tests and takes about 20 s (18.5–19.8 s in my runs). With the image already built, `up` took 8.4 s and the test container finished 16 s later. The first build also downloads base images and npm packages; I did not time that from an empty cache.
+**Test result.** The `test` container's exit code is the result (0 = all passed). The suite has 31 tests and takes about 30 s (28.5 s locally after the code-review fixes). With the image already built, `up` took 8.4 s and the test container finished 16 s later. The first build also downloads base images and npm packages; I did not time that from an empty cache.
 
 To run detached and read the result:
 
@@ -103,17 +103,17 @@ docker rm -f bsm-test-pg
 
 Without `TEST_DATABASE_URL`, the tests use `postgres://postgres:postgres@localhost:55432/bulk_test`. Tests run one file at a time (`--test-concurrency=1`): their workers claim jobs of any workspace in the shared database.
 
-What the tests cover (21 tests, 9 files in `test/`):
+What the tests cover (31 tests, 10 files in `test/`):
 
 | Area | Tests |
 |---|---|
-| Idempotency | Same key replay; 10 concurrent same-key requests; same key with a different body → 422; `"1000"` vs `"1000.00"` and two offsets of one instant are the same job; new key while the same filter is active → same job; same filter after completion → new job |
-| Resume | SIGKILL the worker at about 60 %, a new worker finishes, every invariant holds; SIGKILL more than `MAX_ATTEMPTS` times, each after a committed batch: the job still completes |
-| Collision | Two workers on one job: counters exact, no double history; manual move after selection → `stage_changed`; manual move into the target → `already_in_target`; manual move while a selection is open does not wait |
-| Limits | Over `MAX_JOB_ITEMS` → `too_many_matches`, nothing moved; a batch that always errors → `attempts_exceeded` |
+| Idempotency | Same key replay; 10 concurrent same-key requests; same key with a different body → 422; `"1000"` vs `"1000.00"` and two offsets of one instant are the same job; new key while the same filter is active → same job; same filter after completion → new job; same key and body after completion → `200`, same job |
+| Resume | SIGKILL the worker at about 60 %, a new worker finishes, every invariant holds; SIGKILL more than `MAX_ATTEMPTS` times, each after a committed batch: the job still completes; two workers × 3 slots on one job: one lock holder at a time, health `progressing` |
+| Collision | Two workers on one job: counters exact, no double history; manual move after selection → `stage_changed`; manual move into the target → `already_in_target`; manual move while a selection is open does not wait; a second batch waits for the items an open batch holds, then takes the next ones; the previous `enable_seqscan` is restored |
+| Limits | Over `MAX_JOB_ITEMS` → `too_many_matches`, nothing moved; a batch that always errors → `attempts_exceeded`; a setting at 0 or a rate pause ≥ 60 s stops the worker at start |
 | Ordering | A second job in a workspace waits until the first finishes; a deal created after submit is not moved |
-| Isolation | Workspace B's calls succeed during workspace A's job; another workspace's stage in the deal list → 404 |
-| Other | Health: a new job is not `slow`, a stopped job is `slow` then `stuck`; `created_to` covers its whole millisecond; NUL byte in a name → 400 |
+| Isolation | Workspace B's calls succeed during workspace A's job; another workspace's stage in the deal list → 404; a filter without `stage_id` selects only the job's workspace |
+| Other | Health: a new job is not `slow`, a stopped job is `slow` then `stuck`; `created_to` covers its whole millisecond; a date past year 9999 in UTC → 400; NUL byte in a name → 400; a job lock on id 727274 does not block migrate; a deal locked outside the worker does not hold the slot (`lock-wait`) |
 
 `reports/build-tests.md` lists which guards were proved by removing them (mutation) and which were not.
 
@@ -335,6 +335,14 @@ From the QA and performance reports. None breaks the job's correctness; every QA
 | Second worker container | With jobs ≤ the first container's slots, a second container may claim nothing (correct, no load spreading) | 02 round 2 D |
 | Item list with a `status` filter | Reads all of the job's items (about 3 ms for 50,001) | fixes-perf-1 section 5 |
 | Benchmark generator | Open-loop baselines include generator start-up (max 74–182 ms). The closed loop measures the API process, not the job | 05 section 5 |
+| Batch atomicity tested only through SIGKILL timing | A kill almost always lands between batch transactions, so a change that split a batch into two commits would likely still pass | code-review 10 |
+| No connect timeout or keepalive on the pools (worker too) | During a network partition a query or `connect()` waits for the OS TCP timeout; the slot is stuck that long. The server's idle timeouts free the job lock | code-review 12 |
+| Two submit conflicts in a row | If the matching active job finishes and another with the same filter becomes active twice inside one request, the submit returns `500`. Very rare | code-review 13 |
+| One key, two bodies sent at once | Can be answered with two different jobs instead of `422` for one of them. Only when a client misuses the key | code-review 14 |
+| Body over 100 KB | `413` with code `VALIDATION_FAILED` and message `bad request` | code-review 15 |
+| `GET /jobs/{id}` reads `pg_locks` | Heavy status polling adds lock-manager contention across the database. A heartbeat column would avoid it, but changes the data model | code-review 17 |
+| Same key retried after an active-job answer | Creates a new job once that job completes (DESIGN section 2) | code-review 5 |
+| Job list for an old, busy workspace | With most of its jobs at the lowest ids, the planner can still walk `jobs_pkey` (estimate assumes ids spread evenly); index 003 fixes empty and small workspaces | fixes-code-review 11 |
 
 ## Repository layout
 
@@ -354,7 +362,7 @@ From the QA and performance reports. None breaks the job's correctness; every QA
 ├── scripts/
 │   ├── migrate.ts  seed.ts
 │   └── bench/       benchmark harness (run.mjs, run-all.sh, load, openloop, explain, summarize)
-├── test/            21 end-to-end tests + helpers
+├── test/            31 end-to-end tests + helpers
 └── reports/         build, QA and performance reports
 ```
 
@@ -377,3 +385,5 @@ From the QA and performance reports. None breaks the job's correctness; every QA
 | `reports/fixes-perf-2.md` | Performance fixes 2: item update independent of statistics |
 | `reports/05-performance-final.md` | Final measurement, 3+ runs per case; source of `BENCHMARKS.md` |
 | `reports/06-final-accuracy.md` | Final regression QA after the performance changes |
+| `reports/code-review.md` | Branch code review, 18 ranked findings |
+| `reports/fixes-code-review.md` | Fixes for the code review: what changed, the failing-first proof per test, what was not fixed and why |

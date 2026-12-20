@@ -680,7 +680,7 @@ Defaults are starting points; the benchmark sets the final values.
 | Deal created after submit | Not moved | `created_at <= job.created_at` |
 | Job in workspace A, API calls in workspace B | B's requests succeed during A's job | Worker slots, separate pools |
 
-**As built:** 21 tests in 9 files (`test/`): 16 tests for the 15 rows above, plus 5 added with the fixes, each seen failing without its fix:
+**As built:** 31 tests in 10 files (`test/`): 16 tests for the 15 rows above, plus 15 added with the fixes and the code review (`reports/fixes-code-review.md`), each seen failing without its fix or guard:
 
 | Test | Proves |
 |---|---|
@@ -689,12 +689,21 @@ Defaults are starting points; the benchmark sets the final values.
 | `SIGKILL` more than `MAX_ATTEMPTS` times, each after a committed batch | The job still completes |
 | `created_to = X.123Z` | Selects a deal at `X.123456`; `X.124` and `X.122999` stay out |
 | NUL byte in a deal name | `400 VALIDATION_FAILED`, nothing stored |
+| `created_to` / `created_from` = `9999-12-31T23:00:00-14:00` | `400 VALIDATION_FAILED` (past year 9999 in UTC), not `500` |
+| Filter without `stage_id` matching deals in two workspaces | Only the job's workspace is selected and moved |
+| Two workers × 3 slots on one job | One advisory lock holder at a time, health `progressing`, exact result |
+| Deal locked outside the worker, one slot | Another workspace's job completes meanwhile; the held job is not failed and completes after release |
+| Worker with a setting at 0, or `BATCH_SIZE / BULK_ROWS_PER_SEC` ≥ 60 s | Exits at start with the setting named (2 tests) |
+| Job lock on id 727274 while migrating | Migrate does not wait; its lock does not match a job in health |
+| Same key and body after the job completed | `200`, same `reference_id`, one job |
+| An open batch holds items, a second batch runs | The second waits, then takes the next items |
+| Session `enable_seqscan = off` | Still `off` for the batch's job counter update |
 
 The SIGKILL resume test also checks `waiting_for_worker` while the worker is down, and the `pending` item list.
 
 ## 9. Folder layout
 
-The repository root is the `high/` folder. `problem.pdf` stays out of git. **As built:** see `README.md` "Repository layout"; in addition `migrations/` holds `001_init.sql`, `002_speed_indexes.sql` and `003_jobs_list_index.sql`, `src/worker/` also has `job-write.ts`, `listener.ts` and `log.ts`, `test/` has 9 files and `helpers/`, and `reports/` holds the build, QA and performance reports.
+The repository root is the `high/` folder. `problem.pdf` stays out of git. **As built:** see `README.md` "Repository layout"; in addition `migrations/` holds `001_init.sql`, `002_speed_indexes.sql` and `003_jobs_list_index.sql`, `src/worker/` also has `job-write.ts`, `listener.ts` and `log.ts`, `test/` has 10 files and `helpers/`, and `reports/` holds the build, QA and performance reports.
 
 ```text
 high/
@@ -733,4 +742,4 @@ None changes a table, a column, a path, a header, a response shape or an error c
 | 5.4 | Lock-timeout retry on the same connection | Retried on the same connection, destroyed at turn end; slot waits for a wake-up after other errors | Strict reading of 5.1 step 7; no hot retry loop | `reports/build-worker.md` 5, 7 |
 | 5.4 | Token bucket | Capacity `max(BULK_ROWS_PER_SEC, BATCH_SIZE)` | A batch larger than the rate must still fit | `reports/build-worker.md` 8 |
 | 6 | Base row = newest row ≥ window old, else the `in_progress` row | Ignore processed = 0 rows once a batch committed; base on the first batch commit; judge only after `min(10 s, RATE_WINDOW_SEC)` | A healthy new job showed `slow` for its first seconds | `reports/fixes-phase3.md`, `reports/01-functional-test.md` L1y |
-| 8 | 15 rows | 21 tests (16 for the rows, 5 added) | One test per fixed defect, each seen failing first | `reports/fixes-phase3.md`, `reports/fixes-phase4.md` |
+| 8 | 15 rows | 31 tests (16 for the rows, 15 added) | One test per fixed defect or unguarded rule, each seen failing first | `reports/fixes-phase3.md`, `reports/fixes-phase4.md`, `reports/fixes-code-review.md` |
