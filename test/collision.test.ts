@@ -250,3 +250,36 @@ test('second batch waits for the items an open batch holds, then takes the next 
   const c = await assertJobConsistent(pool, job.id, assert);
   assert.deepEqual([c.completed, c.skipped], [100, 0]);
 });
+
+// Guards: the batch turns seq scans off for the item update only and then restores the value in force before,
+// so a session or database that runs with enable_seqscan = off keeps it for the job counter update.
+test('batch restores the previous enable_seqscan after the item update', async () => {
+  const ws = await createWorkspace(pool, 'collision-seqscan');
+  await insertDeals(pool, ws, ws.stages[0], 10);
+  const { job } = await submitAndSelect(ws, ws.stages[0], ws.stages[2]);
+
+  const client = await pool.connect();
+  const seen: string[] = [];
+  const spy = new Proxy(client, {
+    get(target, prop) {
+      if (prop !== 'query') return Reflect.get(target, prop);
+      return async (sql: string, params?: unknown[]) => {
+        if (typeof sql === 'string' && sql.includes('UPDATE jobs')) {
+          seen.push((await target.query('SHOW enable_seqscan')).rows[0].enable_seqscan);
+        }
+        return target.query(sql, params);
+      };
+    },
+  });
+  try {
+    await client.query('SET enable_seqscan = off');
+    const r = await processBatch(spy, job, 50, 5000);
+    assert.equal(r.completed, 10);
+    assert.deepEqual(seen, ['off'], 'enable_seqscan during the job counter update');
+  } finally {
+    await client.query('RESET enable_seqscan');
+    client.release();
+  }
+  await finish(job);
+  await assertJobConsistent(pool, job.id, assert);
+});

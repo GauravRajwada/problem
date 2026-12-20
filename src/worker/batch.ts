@@ -25,7 +25,10 @@ export async function processBatch(
 ): Promise<BatchResult> {
   await client.query('BEGIN');
   try {
-    await client.query(`SELECT set_config('lock_timeout', $1, true)`, [`${lockTimeoutMs}ms`]);
+    const settings = await client.query<{ seqscan: string }>(
+      `SELECT set_config('lock_timeout', $1, true), current_setting('enable_seqscan') AS seqscan`,
+      [`${lockTimeoutMs}ms`],
+    );
 
     const items = await client.query<{ id: number; opportunity_id: number; from_stage_id: number }>(
       `SELECT id, opportunity_id, from_stage_id
@@ -100,7 +103,7 @@ export async function processBatch(
        RETURNING status`,
       [itemIds, skippedIds, skippedRemarks],
     );
-    await client.query(`SELECT set_config('enable_seqscan', 'on', true)`);
+    await client.query(`SELECT set_config('enable_seqscan', $1, true)`, [settings.rows[0].seqscan]);
     const completed = marked.rows.filter((r) => r.status === 'completed').length;
     const skipped = marked.rows.length - completed;
 
