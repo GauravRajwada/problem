@@ -76,3 +76,32 @@ test('job in workspace A running, API calls in workspace B succeed during it', a
   }
   await assertJobConsistent(pool, await jobIdOf(pool, ref), assert);
 });
+
+// LLD 4.1: another workspace's data is always 404, also as a list filter.
+test("GET /opportunities with another workspace's stage_id is 404; own empty stage is 200", async () => {
+  const a = await createWorkspace(pool, 'list-scope-a');
+  const b = await createWorkspace(pool, 'list-scope-b');
+  await insertDeals(pool, b, b.stages[0], 3);
+
+  const cross = await api.call('GET', `/opportunities?stage_id=${b.stages[0]}`, { ws: a.ref });
+  assert.equal(cross.status, 404, JSON.stringify(cross.body));
+  assert.equal(cross.body.error.code, 'NOT_FOUND');
+
+  const missing = await api.call('GET', '/opportunities?stage_id=999999999', { ws: a.ref });
+  assert.equal(missing.status, 404, JSON.stringify(missing.body));
+
+  const empty = await api.call('GET', `/opportunities?stage_id=${a.stages[0]}`, { ws: a.ref });
+  assert.equal(empty.status, 200, JSON.stringify(empty.body));
+  assert.deepEqual(empty.body.items, []);
+  assert.equal(empty.body.pagination.has_next, false);
+
+  const own = await api.call('GET', `/opportunities?stage_id=${b.stages[0]}&limit=2`, { ws: b.ref });
+  assert.equal(own.status, 200);
+  assert.equal(own.body.items.length, 2);
+  assert.equal(own.body.pagination.has_next, true);
+  assert.equal(own.body.items[0].stage_name, 'Stage 1');
+
+  const past = await api.call('GET', `/opportunities?stage_id=${b.stages[0]}&page_no=5`, { ws: b.ref });
+  assert.equal(past.status, 200);
+  assert.deepEqual(past.body.items, []);
+});

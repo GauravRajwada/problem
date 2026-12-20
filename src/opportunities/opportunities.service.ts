@@ -35,15 +35,27 @@ export class OpportunitiesService {
     });
   }
 
+  // One query: no row = stage not in this workspace (404); one null row = stage exists, page is empty.
   async list(workspaceId: number, stageId: number, paging: Paging) {
     const { rows } = await this.db.pool.query(
-      `${DEAL_SELECT}
-       WHERE o.workspace_id = $1 AND o.stage_id = $2
-       ORDER BY o.id
-       LIMIT $3 OFFSET $4`,
+      `SELECT d.id, d.name, d.value, d.stage_id, s.name AS stage_name, d.status,
+              d.created_by, d.updated_by, d.created_at, d.updated_at
+       FROM stages s
+       LEFT JOIN LATERAL (
+         SELECT o.id, o.name, o.value, o.stage_id, o.status, o.created_by, o.updated_by, o.created_at, o.updated_at
+         FROM opportunities o
+         WHERE o.workspace_id = $1 AND o.stage_id = $2
+         ORDER BY o.id
+         LIMIT $3 OFFSET $4
+       ) d ON true
+       WHERE s.id = $2 AND s.workspace_id = $1`,
       [workspaceId, stageId, paging.limit + 1, paging.offset],
     );
-    return page(rows, paging);
+    if (rows.length === 0) throw ApiError.notFound('stage not found');
+    return page(
+      rows.filter((r) => r.id !== null),
+      paging,
+    );
   }
 
   move(workspaceId: number, userId: number, id: number, stageId: number) {
