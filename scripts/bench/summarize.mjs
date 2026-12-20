@@ -12,7 +12,7 @@ const env = (d, k) => d.workerEnv.find((e) => e.startsWith(`${k}=`))?.split('=')
 console.log('## A. Bulk move\n');
 console.log('| run | BULK_ROWS_PER_SEC | job_items stats | total_items | API wall (s) | client wall (s) | selection (ms) | batch phase (s) | rows/s (batch phase) | batch period first 10 % / middle / last 10 % (ms) | pending read at end (ms) |');
 console.log('|---|---|---|---|---|---|---|---|---|---|---|');
-for (const n of ['a-paced-1', 'a-paced-2', 'a-raw-1', 'a-raw-2', 'a-stale-2000', 'a-stale-0', 'd-bulk']) {
+for (const n of ['a-paced-1', 'a-paced-2', 'a-raw-1', 'a-raw-2', 'a-stale-2000', 'a-stale-0', 'a-stale2-2000', 'a-stale2-0', 'd-bulk']) {
   const d = load(n);
   if (!d) continue;
   const m = d.server;
@@ -49,3 +49,24 @@ for (const i of ['1', '2']) {
   const p = d.proof;
   console.log(`| ${i} | ${p.job.total_items} | ${k.lastCommitBeforeRestart.processed} | ${k.killToRestartMs} | ${k.lastCommitToFirstBatchAfterMs} | ${k.restartToCompletionMs} | ${k.killToCompletionMs} | ${s(d.server.apiWallMs)} | ${p.job.counters_add_up} | ${p.items.pending} | ${p.history.history_rows_for_job === p.items.completed} (${p.history.history_rows_for_job}) | ${p.completedWithoutExactlyOneHistory.n} | ${p.historyForSkipped.n} | ${p.completedNotInTarget.n} | ${p.otherDealsChanged.n} |`);
 }
+
+console.log('\n## B. Interactive load, open loop (fixed request rate)\n');
+console.log('| run | workspace | phase | n | req/s | err % | p50 / p95 / p99 / max from schedule (ms) | service p50 / p95 / p99 / max (ms) |');
+console.log('|---|---|---|---|---|---|---|---|');
+const jobs = [];
+for (const i of ['1', '2']) {
+  for (const phase of ['baseline', 'during']) {
+    const d = load(`o-${phase}-${i}`);
+    if (!d) continue;
+    const f = (x) => `${x.p50} / ${x.p95} / ${x.p99} / ${x.max}`;
+    for (const ws of ['large', 'small']) {
+      const e = d.load.byEndpoint[`${ws}|ALL`];
+      console.log(`| ${i} | ${ws} | ${phase} | ${e.count} | ${e.rps} | ${e.errorRate} | ${f(e.latency)} | ${f(e.service)} |`);
+    }
+    if (d.bulk) {
+      const m = d.bulk.server;
+      jobs.push(`run ${i} job: ${m.totalItems} items, wall ${s(m.apiWallMs)} s, ${m.batchPhaseRowsPerSec} rows/s; lock-wait samples ${d.locks.samplesWithWait}/${d.locks.samples}; max in flight ${d.maxInflight}; cpu ${JSON.stringify(d.cpu)}`);
+    }
+  }
+}
+console.log(`\n${jobs.join('\n')}`);

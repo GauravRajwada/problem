@@ -2,6 +2,8 @@
 //   node scripts/bench/run.mjs fresh [--rows-per-sec N]   re-create the stack (down -v), seed --size large
 //   node scripts/bench/run.mjs bulk                         A: one bulk move of the chosen filter
 //   node scripts/bench/run.mjs load --mode baseline|during [--vus 8] [--seconds 30]   B (+ D statements)
+//   node scripts/bench/run.mjs openloop --mode baseline|during [--large-rps 736] [--small-rps 350] [--seconds 30]
+//                                                           B at a fixed request rate (default: round 1's rate)
 //   node scripts/bench/run.mjs kill [--at 0.6] [--down-ms 5000]                C: kill and resume + SQL proof
 //   node scripts/bench/run.mjs explain                      D: EXPLAIN suite (rolled back), sizes
 //   node scripts/bench/run.mjs sizes | tiny                 table/index sizes | one small job per workspace
@@ -9,6 +11,7 @@ import { PENDING_SELECT, countMatches, jobMetrics, runBulk, workerLog } from './
 import { ensureExtension, explainSuite, lockSampler, resetStatements, sizes, tableScans, topStatements } from './dbstats.mjs';
 import { compose, http, saveResult, sleep, uuid, waitForApi, withDb, workspaces } from './lib.mjs';
 import { report, runLoad, workspaceShape } from './load.mjs';
+import { cpuSampler, reportOpenLoop, runOpenLoop } from './openloop.mjs';
 
 const args = process.argv.slice(2);
 const cmd = args[0];
@@ -139,6 +142,42 @@ async function load() {
   saveResult(`load-${mode}`, out);
 }
 
+async function openloop() {
+  const mode = opt('mode', 'baseline');
+  const rates = { large: Number(opt('large-rps', '736')), small: Number(opt('small-rps', '350')) };
+  const seconds = Number(opt('seconds', '30'));
+  const ctx = await context();
+  const env = await workerEnv();
+  const tinyLarge = await tinyJob(ctx.large, ctx.stage);
+  const tinySmall = await tinyJob(ctx.small, ctx.stage);
+  let largeJobRef = tinyLarge.ref;
+  const targets = [
+    { label: 'large', ws: ctx.large, shape: await workspaceShape(ctx.large.id), jobRef: () => largeJobRef, rate: rates.large },
+    { label: 'small', ws: ctx.small, shape: await workspaceShape(ctx.small.id), jobRef: () => tinySmall.ref, rate: rates.small },
+  ];
+  const before = await countMatches(ctx.large.id, ctx.filter, ctx.target);
+  const stopCpu = cpuSampler();
+  await resetStatements();
+  const stopLocks = lockSampler(100);
+  let bulkRun = null;
+  const result = await runOpenLoop({
+    targets,
+    stop: async () => {
+      if (mode === 'baseline') return sleep(seconds * 1000);
+      await sleep(2000);
+      bulkRun = await runBulk({ ws: ctx.large, filter: ctx.filter, target: ctx.target, onSubmitted: (ref) => (largeJobRef = ref) });
+    },
+  });
+  const locks = await stopLocks();
+  const statements = await topStatements(15);
+  // Window = the baseline's planned seconds, or submit .. completion seen by the poller.
+  const window = mode === 'baseline' ? [result.start, result.start + seconds * 1000] : [bulkRun.tSubmit, bulkRun.tSeen];
+  const out = { cmd: 'openloop', mode, rates, workerEnv: env, maxInflight: result.maxInflight, load: reportOpenLoop(result, window), locks, statements, cpu: await stopCpu(window) };
+  if (bulkRun) out.bulk = { matchesBefore: before, clientWallMs: bulkRun.clientWallMs, healthSeen: bulkRun.healthSeen, server: await jobMetrics(bulkRun.ref) };
+  console.log(JSON.stringify(out, null, 2));
+  saveResult(`openloop-${mode}`, out);
+}
+
 const PROOF_SQL = {
   job: `SELECT status, total_items, total_items_completed AS completed, total_items_skipped AS skipped,
                total_items_completed + total_items_skipped = total_items AS counters_add_up
@@ -243,7 +282,7 @@ async function sizesCmd() {
   console.log(JSON.stringify(out, null, 2));
 }
 
-const commands = { fresh, bulk, load, kill, explain, tiny, sizes: sizesCmd };
+const commands = { fresh, bulk, load, openloop, kill, explain, tiny, sizes: sizesCmd };
 if (!commands[cmd]) {
   console.error(`usage: node scripts/bench/run.mjs ${Object.keys(commands).join('|')} [options]`);
   process.exit(2);

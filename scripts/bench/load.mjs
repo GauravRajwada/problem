@@ -28,7 +28,7 @@ export async function workspaceShape(wsId) {
 
 const rnd = (n) => Math.floor(Math.random() * n);
 
-function pickOp(hasJob) {
+export function pickOp(hasJob) {
   let x = Math.random() * (hasJob ? 1 : 0.95);
   for (const [op, w] of MIX) {
     if (x < w) return op;
@@ -45,7 +45,7 @@ function pickPage(deals) {
   return Math.min(p, last);
 }
 
-async function one(op, ws, shape, jobRef) {
+export async function one(op, ws, shape, jobRef) {
   switch (op) {
     case 'list': {
       const st = shape.stages[rnd(shape.stages.length)];
