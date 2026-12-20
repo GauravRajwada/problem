@@ -3,7 +3,7 @@ import { after, before, test } from 'node:test';
 import { Pool } from 'pg';
 import { assertJobConsistent, createWorkspace, insertDeals, jobIdOf, prepareDatabase, scalar } from './helpers/db';
 import { Api, expectStatus, waitForJob } from './helpers/http';
-import { kill, killAll, startApi, startWorker } from './helpers/procs';
+import { kill, killAll, sleep, startApi, startWorker } from './helpers/procs';
 
 let pool: Pool;
 let api: Api;
@@ -142,4 +142,61 @@ test('SIGKILL more than MAX_ATTEMPTS times, each after a committed batch: the jo
   assert.equal(c.completed, DEALS);
   const claims = await scalar(pool, `SELECT count(*)::int FROM job_history WHERE job_id = $1 AND attempts = 1`, [jobId]);
   assert.ok(claims >= KILLS + 1, `every run claimed the job, got ${claims} claims`);
+});
+
+// Guards: the job's advisory lock (scheduler claim). Two worker processes with 3 slots each and short slices
+// on one job: the job rotates between slots, but at most one session holds its lock at any time, health
+// shows 'progressing' while it runs, and the result is exact.
+test('two workers with several slots on one job: one lock holder at a time, health progressing', async () => {
+  const total = 2000;
+  const env = { WORKER_SLOTS: '3', BATCH_SIZE: '50', BULK_ROWS_PER_SEC: '500', SLICE_BATCHES: '2', POLL_INTERVAL_MS: '100' };
+  const ws = await createWorkspace(pool, 'lock-one-holder');
+  await insertDeals(pool, ws, ws.stages[0], total);
+  const sub = await api.submitJob(ws.ref, { stage_id: ws.stages[0] }, ws.stages[3]);
+  expectStatus(sub, 202, 'submit');
+  const ref = sub.body.reference_id;
+  const jobId = await jobIdOf(pool, ref);
+
+  const workers = [startWorker(env), startWorker(env)];
+  const healths = new Set<string>();
+  let maxHolders = 0;
+  let finished = false;
+  const sampler = (async () => {
+    while (!finished) {
+      const holders = await scalar(
+        pool,
+        `SELECT count(*)::int FROM pg_locks
+         WHERE locktype = 'advisory' AND granted AND objsubid = 1
+           AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+           AND classid = ($1::bigint >> 32)::oid AND objid = ($1::bigint & 4294967295)::oid`,
+        [jobId],
+      );
+      maxHolders = Math.max(maxHolders, holders);
+      await sleep(10);
+    }
+  })();
+  let done: any;
+  try {
+    done = await waitForJob(
+      api, ws.ref, ref, 'finished',
+      (j) => {
+        healths.add(j.health);
+        return j.status === 'completed' || j.status === 'failed';
+      },
+      60000, workers,
+    );
+  } finally {
+    finished = true;
+    await sampler;
+    await Promise.all(workers.map((w) => kill(w)));
+  }
+  assert.equal(done.status, 'completed', `job must complete, got ${done.status} ${done.remark ?? ''}`);
+  assert.equal(maxHolders, 1, `exactly one lock holder at a time, max seen ${maxHolders}`);
+  assert.ok(healths.has('progressing'), `health must show 'progressing' during the run, saw ${[...healths]}`);
+  const claims = workers
+    .flatMap((w) => w.output().split('\n'))
+    .filter((l) => l.includes('"event":"claim"') && l.includes(`"job_id":${jobId},`)).length;
+  assert.ok(claims >= 2, `the job must rotate between slots (claims=${claims})`);
+  const c = await assertJobConsistent(pool, jobId, assert);
+  assert.equal(c.completed, total);
 });
