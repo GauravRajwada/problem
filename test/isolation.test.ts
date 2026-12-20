@@ -105,3 +105,37 @@ test("GET /opportunities with another workspace's stage_id is 404; own empty sta
   assert.equal(past.status, 200);
   assert.deepEqual(past.body.items, []);
 });
+
+// Guards: the selection's workspace condition. A filter without stage_id (created_by, status) matches
+// deals in every workspace; only the job's workspace may be selected and moved.
+test("a filter without stage_id selects and moves only the job's workspace deals", async () => {
+  const a = await createWorkspace(pool, 'select-scope-a');
+  const b = await createWorkspace(pool, 'select-scope-b');
+  const user = 800000000 + Math.floor(Math.random() * 100000000);
+  const aIds = await insertDeals(pool, a, a.stages[0], 30, { createdBy: user, status: 'won' });
+  const bIds = await insertDeals(pool, b, b.stages[0], 30, { createdBy: user, status: 'won' });
+
+  const sub = await api.submitJob(a.ref, { created_by: user, status: 'won' }, a.stages[2]);
+  expectStatus(sub, 202, 'submit');
+  const ref = sub.body.reference_id;
+  const worker = startWorker();
+  let done: any;
+  try {
+    done = await waitForJob(api, a.ref, ref, 'finished', (j) => j.status === 'completed' || j.status === 'failed', 30000, [worker]);
+  } finally {
+    await kill(worker);
+  }
+  assert.equal(done.status, 'completed', `job must complete, got ${done.status} ${done.remark ?? ''}`);
+  assert.equal(done.total_items, aIds.length);
+
+  const items = await api.allItems(a.ref, ref);
+  assert.deepEqual(items.map((i: any) => i.opportunity_id).sort((x: number, y: number) => x - y), aIds);
+  const bMoved = await pool.query(
+    'SELECT count(*)::int AS n FROM opportunities WHERE id = ANY($1::bigint[]) AND stage_id <> $2',
+    [bIds, b.stages[0]],
+  );
+  assert.equal(bMoved.rows[0].n, 0, "the other workspace's deals stay in their stage");
+  const bItems = await pool.query('SELECT count(*)::int AS n FROM job_items WHERE opportunity_id = ANY($1::bigint[])', [bIds]);
+  assert.equal(bItems.rows[0].n, 0, "no job_items row for the other workspace's deals");
+  await assertJobConsistent(pool, await jobIdOf(pool, ref), assert);
+});
