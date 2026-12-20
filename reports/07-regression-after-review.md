@@ -205,3 +205,94 @@ Setup:
 ## Teardown
 
 `docker compose -p bsmrevqa down -v` after this report.
+
+---
+
+# Round 2 — after the regression fixes
+
+Tester: QA agent, fresh context. Inputs: `problem.pdf`, README / DESIGN / LLD, the code, and round 1 above. Changes checked: `git log 4c9482e..HEAD` = `d1c0ffd` (stuck judged from `job_history`), `1cedbcd` (`lock_timeout` in the selection, slot given away), `9c666a7` (worker-only settings validated only in the worker: `api-config.ts` / `worker-config.ts`), `da6b008` (README test count), `5beca8e` (report). HEAD `5beca8e`, `git status --short` empty before this section.
+
+**Result:** all five round-1 findings are fixed. The full regression passes. One new low observation (N-01).
+
+| Group | Rows | PASS | FAIL |
+|---|---|---|---|
+| 1 Bring-up and flakiness | 3 | 3 | 0 |
+| 2 Round-1 findings re-verified | 9 | 9 | 0 |
+| 3 Core regression | 9 | 9 | 0 |
+| 4 Whole-database sweep | 1 | 1 | 0 |
+| 5 New observation | 1 | 0 | 1 (low) |
+
+**Environment:** Docker server 29.10.2, Compose 5.8.1, project `bsmrev2`. Small seed from `up`, then `run --rm seed --size large` (500,000 deals). Audit: round-1 `setup.sql` (trigger `qa_job_write`, `qa_status_snap`, `qa_stage_snap`) installed after the large seed, then `qa_stage_snap.base` = 537,500 (max history id). Scripts: `/Users/gaurav/.claude/jobs/5ea64245/tmp/qa-rev2/`. Reused from `qa-rev/` after reading them, with only the project name and paths changed: `qa.py`, `chk.py`, `big.py`, `setup.sql`, `sweep.sql`, `fn/lib.mjs`, `fn/api.mjs`, `fn/bulk.mjs`. New: `r2.py` (modes `STUCK`, `HEALTHY`, `SLOW`, `SELLOCK`). Raw output is in the `*.out` files there.
+
+Invariants per job are round 1's (`qa.py:inv`, plus `chk.py` `exact_compare` / `rule_check` on the large jobs).
+
+## R2-1. Bring-up and flakiness (3 / 3)
+
+| ID | Check | Expected | Actual | Result |
+|---|---|---|---|---|
+| R2-S01 | `docker compose -p bsmrev2 up -d --build`; `docker wait bsmrev2-test-1` and summary | exit 0, 0 failures | `up exit=0` (8.3 s, image rebuilt: `RUN npm run build` step ran; `dist/src/config/` holds `api-config.js`, `worker-config.js`). `wait=0`; `ℹ tests 34 ℹ pass 34 ℹ fail 0 ℹ duration_ms 34454.0` | PASS |
+| R2-S02 | `docker compose -p bsmrev2 run --rm test` #1 | exit 0 | `exit=0`; 34 / 34 / 0; 35204.2 ms | PASS |
+| R2-S03 | same #2 | exit 0 | `exit=0`; 34 / 34 / 0; 33977.4 ms | PASS |
+
+## R2-2. Round-1 findings re-verified (9 / 9)
+
+| ID | Round-1 finding | Check | Expected | Actual | Result |
+|---|---|---|---|---|---|
+| R2-F1a | R-W06 (medium) | `r2.py STUCK`: 4 slots, worker 500 rows/s, api `STUCK_AFTER_SEC=60`. Small 3 `{status: open}` → 37, job 28, 1,888 items. Last item's deal 28249 held `FOR UPDATE` 90 s; polled every 1 s | `stuck` about 60 s after the last committed progress | Progress stopped at 1,500 at t=2.1 s. `progressing 0.1–9.3 s`, `slow 10.3–61.3 s`, **`stuck 62.3–89.8 s`**. First `stuck` 60.2 s after the last progress. Counts `{progressing: 10, slow: 51, stuck: 28}`. `updated_at` still moved every ~11 s (`20:17:50, 20:18:01, 20:18:12, …`) and no longer resets it | PASS |
+| R2-F1b | R-W06 | Same job after the release | completed, exact | `completed/done total=1888 c=1888 s=0` 0.01 s after release, `attempts=0`. Locked deal: `completed`, stage 37. `INV … job_hist=23/writes=23 problems=[]` | PASS |
+| R2-F2 | R-W06 side | `r2.py HEALTHY`: Large `{stage_id: 78, value_max: <20,000th value>}` → 79, defaults, poll every 250 ms | never `stuck` | 20,000 items, 38 polls over 9.86 s: `{queued: 2, progressing: 35, done: 1}`, all `200`. 0 `stuck`, 0 `slow`. `INV … job_hist=49/writes=49 problems=[]` | PASS |
+| R2-F3 | R-W06 side | `r2.py SLOW`: worker `BULK_ROWS_PER_SEC=50`, Small 5 `{status: open}` → 63, 3,466 items, poll every 0.5 s for 40 s | `slow` appears | `progressing 0.5–9.9 s` (500), **`slow 10.4–40.0 s`** (2,000). 0 `stuck`. After restoring the worker: `completed 3466`, `problems=[]` | PASS |
+| R2-F4a | X-01 (low) | `r2.py SELLOCK`: `WORKER_SLOTS=1`. Deal 24776 (Small 3, `lost`) held `FOR UPDATE` **before** submit, 41.3 s. A: Small 3 `{status: lost}` → 41; B (2 s later): Small 4 `{status: lost}` → 51 | B completes on the only slot while A is blocked | **B completed at +4.6 s** (264 items) while A stayed `created`. Worker log: A `selection` `{lock_wait: 19, selected: 1}`, code `55P03`, each wait ~2,010–2,024 ms (`LOCK_TIMEOUT_MS` 2000) | PASS |
+| R2-F4b | X-01 | A's attempts and completion | attempts not used up; completes after release | 20 claims of A (more than `MAX_ATTEMPTS = 5`), max attempts while held `1`, history `0,1,0,1,…,1,0,0,0`. Final `completed 220` 0.02 s after release, `attempts=0`, locked deal `completed` in stage 41. A `job_hist=44/writes=44 problems=[]`; B `6/6 problems=[]` | PASS |
+| R2-F5a | X-03 (low) | `docker compose -p bsmrev2 run --rm --no-deps -e <setting> worker` | exit ≠ 0, clear message | `BATCH_SIZE=0` → `exit=1 :: Error: BATCH_SIZE must be an integer >= 1, got "0"`; `WORKER_SLOTS=0` → same form; `POLL_INTERVAL_MS=abc` → `… got "abc"`; `BATCH_SIZE=500 BULK_ROWS_PER_SEC=5` → `Error: BATCH_SIZE / BULK_ROWS_PER_SEC must be under 60 s (the worker's idle_session_timeout), got 500 / 5` | PASS |
+| R2-F5b | X-03 | `run -d --no-deps` api with `BATCH_SIZE=0 WORKER_SLOTS=0 MAX_ATTEMPTS=0`, and with `BATCH_SIZE=500 BULK_ROWS_PER_SEC=5`; `/health` from inside | API starts | Both: `state=running health=200 {"status":"ok"}`. Control: api with its own bad `STUCK_AFTER_SEC=abc` still exits 1 (`must be an integer >= …`) | PASS |
+| R2-F6 | X-02 (low) | Documented test counts vs the real count | equal | Suite runs 34; `grep -c "test("` over `test/*.ts` = 34. README:52 "34 tests", :59 `ℹ tests 34 / ℹ pass 34`, :106 "34 tests, 10 files", :316 "34 end-to-end tests", :365 "34 end-to-end tests"; LLD:687 and :755 "34 tests". No "21" or "31" left | PASS |
+
+## R2-3. Core regression (9 / 9)
+
+| ID | Scenario | Expected | Actual | Result |
+|---|---|---|---|---|
+| R2-G01 | `fn/api.mjs <Small1> <Small2>`: every endpoint's happy path and main errors | all pass | `exit=0`, `PASS 94 FAIL 0`. E.g. `E06 … 1 ref, statuses 200x9, 202`, `E04 422 IDEMPOTENCY_KEY_REUSED`, `C13 404`, `D07 422 STAGE_INACTIVE`, `I04 399 equal=true flags_ok=true` | PASS |
+| R2-G02 | `fn/bulk.mjs <Main>`: one bulk move per filter field, SQL-checked | all pass | `exit=0`, `PASS 51 FAIL 0`. Sets equal SQL: J1 (status + value range, late deal) 8,271; J2 (owner) 379; J3 (status) 1,544; J4 (value range) 1,123; J5 (dates, `+05:30`) 3,035; J6 (combination) 7,762. Each: 1 history row per moved deal, 0 outside the selection, 0 status changes | PASS |
+| R2-G03 | J6 with 20 manual PUTs while it ran (pending 5,762 at edit) | exact remarks | `7742+20`. 10 `skipped: stage_changed: expected 3, found 8` with the person's stage kept (`now8`); 10 `skipped: already_in_target`; 0 job history rows for edited deals | PASS |
+| R2-G04 | `big.py MIX`: Large `{stage_id: 75, value_max: 93912.11}` → 77, 800 PUTs on the last 1,200 items while running | exact per item | `selected total=49000 after 0.70s`; `manual PUTs {200: 800}` at processed 3,000. `completed done 49000 48600 400`, wall 24.69 s (1,984 /s). `EXACT … mismatches=0` | PASS |
+| R2-G05 | G04 invariants | 0 / `[]` | `RULE violations 0`. `INV … opp_hist=48600 job_hist=111/writes=111 problems=[] attempts 0`. Status changed 0; moved outside the snapshot 0 | PASS |
+| R2-G06 | `big.py KILL`: Large `{stage_id: 74, value_max: 24952.81}` → 80, 48,000 items, `kill -s KILL worker` at ≥ 60 %, 800 PUTs on pending items while down, `up -d worker` | waiting_for_worker; resumes exactly | 5 samples `in_progress/waiting_for_worker c=29500 db_done\|hist=29500\|29500`; worker `exited exit=137`; pending 18,500. `completed done 48000 47600 400`, restart→done 9.61 s. `EXACT … mismatches=0`; 36 batches mix skipped and completed | PASS |
+| R2-G07 | G06 invariants | 0 / `[]` | `RULE violations 0`. `INV … opp_hist=47600 job_hist=108/writes=108 problems=[] attempts 0`. Status changed 0; moved outside 0 | PASS |
+| R2-G08 | `big.py DBR`: Large `{stage_id: 76, value_max: 241175.57}` → 82, 45,000 items, `docker compose restart db` at 13,500 | completes, api / worker not restarted | `restart db exit 0 7.0s`. GET codes `{500: 1, 200: 50}` (the documented 500 during the restart). `completed 45000 45000 0`, 15.9 s after the restart. api / worker `running restarts=0`; `/health 200` | PASS |
+| R2-G09 | G08 invariants | 0 / `[]` | `EXACT mismatches=0`. `RULE violations 0`. `INV … job_hist=104/writes=104 problems=[] attempts 0`. Status changed 0; moved outside 0 | PASS |
+
+## R2-4. Whole-database sweep (1 / 1)
+
+`sweep.sql` at the end (`sweep.out`): jobs `completed=20`; completed jobs with sum≠total / total≠items / pending>0: 0; counters ≠ item counts: 0; completed items without exactly 1 job history row: 0; job history rows for non-completed items / outside the snapshot / stage ≠ target: 0 / 0 / 0; **job_history rows / jobs writes 572 / 572**; jobs whose count ≠ writes: 0; last row ≠ jobs row: 0; deal status changed vs baseline: 0; stage ≠ newest history row: 0; deals moved with no history row after baseline: 0; job-moved history rows 190,470. Worker log: no `job_failed` events; no failed jobs. PASS.
+
+## R2-5. New observation (low)
+
+| ID | Check | Expected | Actual | Result |
+|---|---|---|---|---|
+| N-01 | Health of a job whose **selection** is blocked by an outside `FOR UPDATE` (R2-F4) | README / LLD 6: `queued` = "waiting for a slot, or for an earlier job of the same workspace" | A read `queued` for all 33 polls over the 41 s hold, while it got the slot 20 times and lost it to the lock each time. The health rule returns `queued` for any `created` job before it checks progress, so a selection blocked for good reads `queued` forever, never `stuck`. Same class as round-1 R-W06, one step earlier; the job itself is correct | FAIL (low, new) |
+
+## Commands (key)
+
+```
+docker compose -p bsmrev2 up -d --build; docker wait bsmrev2-test-1; docker logs bsmrev2-test-1
+docker compose -p bsmrev2 run --rm test            # x2
+docker compose -p bsmrev2 run --rm seed --size large
+psql < setup.sql; ALTER TABLE qa_stage_snap ADD COLUMN base bigint; UPDATE … SET base = 537500
+node fn/api.mjs <ws2 ref> <ws3 ref>; node fn/bulk.mjs <ws1 ref>
+python3 r2.py STUCK | HEALTHY | SLOW | SELLOCK
+docker compose -p bsmrev2 run --rm --no-deps -e BATCH_SIZE=0 worker      # and the other settings
+docker compose -p bsmrev2 run -d --name qa-api-cfg --no-deps -e BATCH_SIZE=0 … api; docker exec qa-api-cfg node -e "fetch('http://localhost:3000/health')…"
+python3 big.py MIX; python3 big.py KILL; python3 big.py DBR
+psql < sweep.sql
+```
+
+Harness notes (not product failures): the first `fn/api.mjs` / `fn/bulk.mjs` runs were started without the workspace arguments and got `400 MISSING_WORKSPACE_HEADER`; rerun with the arguments as above. The first `STUCK` run used `{stage_id: 41}` (282 items) and finished before the lock was taken; rerun with `{status: open}` (1,888 items).
+
+## Failures
+
+- High: none. Medium: none.
+- Low: N-01 (new) — a job blocked in its selection by an outside row lock shows `queued` for as long as the lock is held, never `stuck`.
+- Round-1 findings R-W06, X-01, X-02, X-03: all fixed (R2-F1a … R2-F6).
+
+`docker compose -p bsmrev2 down -v` after this section.
