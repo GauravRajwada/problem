@@ -1,9 +1,10 @@
-import { readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Client } from 'pg';
 import { config } from '../src/config/config';
 
-const MIGRATIONS_DIR = join(__dirname, '..', '..', 'migrations');
+// scripts/ under tsx, dist/scripts/ when compiled.
+const MIGRATIONS_DIR = [join(__dirname, '..', 'migrations'), join(__dirname, '..', '..', 'migrations')].find(existsSync) ?? '';
 
 /** Applies every migrations/*.sql file not yet applied, in name order, each in its own transaction. */
 export async function runMigrations(databaseUrl: string = config.databaseUrl): Promise<string[]> {
