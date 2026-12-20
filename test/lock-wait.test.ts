@@ -6,6 +6,7 @@ import { Api, expectStatus, waitForJob } from './helpers/http';
 import { killAll, Proc, startApi, startWorker, waitFor } from './helpers/procs';
 
 const MAX_ATTEMPTS = 2;
+const STUCK_AFTER_SEC = 5;
 
 let pool: Pool;
 let api: Api;
@@ -13,7 +14,7 @@ let worker: Proc;
 
 before(async () => {
   pool = await prepareDatabase();
-  api = new Api((await startApi()).base);
+  api = new Api((await startApi({ STUCK_AFTER_SEC: String(STUCK_AFTER_SEC) })).base);
   worker = startWorker({
     WORKER_SLOTS: '1',
     LOCK_TIMEOUT_MS: '200',
@@ -70,6 +71,50 @@ test('a deal locked elsewhere does not hold the slot: other job runs, held job c
     assert.equal(doneA.status, 'completed', `job A must complete, got ${doneA.status} ${doneA.remark ?? ''}`);
     const c = await assertJobConsistent(pool, jobA, assert);
     assert.equal(c.completed, aIds.length);
+  } finally {
+    await holder.query('ROLLBACK').catch(() => undefined);
+    holder.release();
+  }
+});
+
+// Guards: `stuck` is judged from committed progress in job_history (job-health.ts), not from jobs.updated_at.
+// Each lock-wait turn writes jobs (claim, give-away) about every second here; those writes must not keep a
+// blocked job out of `stuck`.
+test('a job blocked by a row lock shows stuck after STUCK_AFTER_SEC, and completes after release', async () => {
+  const ws = await createWorkspace(pool, 'stuck-lock');
+  const ids = await insertDeals(pool, ws, ws.stages[0], 120);
+  const last = ids[ids.length - 1];
+
+  const holder: PoolClient = await pool.connect();
+  try {
+    // NO KEY UPDATE lets the selection insert its items; once it has committed, the lock becomes FOR UPDATE.
+    await holder.query('BEGIN');
+    await holder.query('SELECT id FROM opportunities WHERE id = $1 FOR NO KEY UPDATE', [last]);
+    const sub = await api.submitJob(ws.ref, { stage_id: ws.stages[0] }, ws.stages[2]);
+    expectStatus(sub, 202, 'submit');
+    const jobId = await jobIdOf(pool, sub.body.reference_id);
+    await waitFor('selection committed', async () => {
+      const r = await pool.query<{ total_items: number | null }>('SELECT total_items FROM jobs WHERE id = $1', [jobId]);
+      return r.rows[0].total_items !== null ? true : undefined;
+    }, 20000, 50, [worker]);
+    await holder.query('SELECT id FROM opportunities WHERE id = $1 FOR UPDATE', [last]);
+
+    await waitFor('lock conflict', async () => (worker.output().includes(`"event":"batch_lock_retry","slot":0,"job_id":${jobId},`) ? true : undefined), 20000, 50, [worker]);
+    const blockedAt = Date.now();
+    const blocked = await api.getJob(ws.ref, sub.body.reference_id);
+    assert.equal(blocked.body.total_items_completed, 100, 'the first batch committed, the second is blocked');
+
+    const stuckAt = await waitFor('health stuck while the lock is held', async () => {
+      const r = await api.getJob(ws.ref, sub.body.reference_id);
+      return r.body.health === 'stuck' ? Date.now() : undefined;
+    }, (STUCK_AFTER_SEC + 10) * 1000, 100, [worker]);
+    assert.ok(stuckAt - blockedAt >= (STUCK_AFTER_SEC - 1) * 1000, `stuck after ${stuckAt - blockedAt} ms, before STUCK_AFTER_SEC`);
+
+    await holder.query('ROLLBACK');
+    const done = await waitForJob(api, ws.ref, sub.body.reference_id, 'completed after release', (j) => j.status === 'completed' || j.status === 'failed', 30000, [worker]);
+    assert.equal(done.status, 'completed', `job must complete, got ${done.status} ${done.remark ?? ''}`);
+    const c = await assertJobConsistent(pool, jobId, assert);
+    assert.equal(c.completed, ids.length);
   } finally {
     await holder.query('ROLLBACK').catch(() => undefined);
     holder.release();

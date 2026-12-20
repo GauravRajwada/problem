@@ -169,7 +169,7 @@ Job `status`: `created` → `in_progress` → `completed`, or `failed` (`remark`
 | `done` / `failed` | Final |
 | `queued` | Waiting for a slot, or for an earlier job of the same workspace |
 | `waiting_for_worker` | `in_progress`, but no worker holds it (worker crashed or the job is between turns). Picked up within the 5 s poll |
-| `stuck` | A worker holds it, but nothing committed for 60 s |
+| `stuck` | A worker holds it, but no items were processed for 60 s (from `job_history`; claims and lock-wait give-aways do not count) |
 | `slow` | A worker holds it, and its recent rate is below 200 items/s. The rate is measured from the first batch commit (from the selection while no batch has committed), and over the last 30 s once the job is older. Judged only after 10 s |
 | `progressing` | Anything else that is `in_progress` |
 
@@ -234,7 +234,7 @@ Environment variables. Compose passes the ones marked "compose" from your shell,
 | `LOCK_RETRY_DELAY_MS` | 200 | worker | Wait before retrying a batch after a lock timeout or deadlock; after 5 in a row the slot gives the job up until the next claim (compose) |
 | `MAX_JOB_ITEMS` | 50000 | worker | More matches → job fails `too_many_matches`, ≥ 1 (compose) |
 | `MAX_ATTEMPTS` | 5 | worker | Claims in a row with no committed progress before `attempts_exceeded`, ≥ 1 (compose) |
-| `STUCK_AFTER_SEC` | 60 | api | No commit for this long → `stuck` (compose) |
+| `STUCK_AFTER_SEC` | 60 | api | No processed items for this long → `stuck` (compose) |
 | `SLOW_BELOW_ROWS_PER_SEC` | 200 | api | Rate under this → `slow` (compose) |
 | `RATE_WINDOW_SEC` | 30 | api | Window for the recent rate (compose) |
 | `API_POOL_SIZE` | 20 | api | API connection pool (compose) |

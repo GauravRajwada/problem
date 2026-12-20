@@ -624,6 +624,8 @@ The rules are checked in this order. The first match wins, so every job gets exa
 | 6 | `slow` | `in_progress`, lock held, recent rate below `SLOW_BELOW_ROWS_PER_SEC` |
 | 7 | `progressing` | everything else that is `in_progress` |
 
+**As built, rule 5** (`reports/fixes-regression.md`): "`updated_at` older than" is "no committed progress for longer than `STUCK_AFTER_SEC`", read from `job_history`, not from `jobs.updated_at`. Progress = processed (`total_items_completed + total_items_skipped`) changed. The time of the last progress is the `created_at` of the first `in_progress` row after the newest row whose processed differs from the job's current value; with no such row (no batch has committed), it is the selection row. Claims, lock-wait give-aways and `attempts` resets keep processed, so they do not reset it. Before, each lock-wait turn (5.4) wrote `jobs` about every 11 s, and a job blocked by an outside row lock stayed `slow` forever (`reports/07-regression-after-review.md` R-W06). One query on `job_history_job_id_id (job_id, id)`: a backward scan to the newest differing row, then a forward scan from it bounded by row comparisons `(job_id, id) > ($1, <id>)` and `<= ($1, max)`, so it starts and stops inside the job (0.1 ms, 5–7 buffers on a job with 20,003 rows; with a plain `job_id = $1 AND id > <id>` the planner took the primary key and filtered 29,603 rows). Test: `test/lock-wait.test.ts` ("shows stuck after STUCK_AFTER_SEC").
+
 Recent rate = processed items now minus processed items in the newest `job_history` row that is at least `RATE_WINDOW_SEC` old, divided by the seconds between the two. Processed = `total_items_completed + total_items_skipped`. If no row is that old yet, the `in_progress` row is used. A lifetime average would hide a job that has stopped moving.
 
 **As built** (`src/jobs/job-health.ts`, `reports/fixes-phase3.md`). Only `in_progress` rows of `job_history` are used. The base row is the first match of:
@@ -636,7 +638,7 @@ Rate = (processed now − processed at the base) / seconds since the base, from 
 
 Why: the selection rows have processed = 0 and their time is the start of the selection transaction, so a base on them counted selection time as zero progress, and a healthy new job showed `slow` for its first seconds. A rate over a shorter span than 10 s is one batch more or less. The rules and their order are unchanged.
 
-Trade-offs: a job blocked from its first batch shows `progressing` for up to 10 s, then `slow`, then `stuck` at `STUCK_AFTER_SEC`. A job resumed after a long pause can show `slow` for up to about `RATE_WINDOW_SEC` after it resumes.
+Trade-offs: a job blocked from its first batch shows `progressing` for up to 10 s, then `slow`, then `stuck` at `STUCK_AFTER_SEC`. A job resumed after a long pause can show `slow` for up to about `RATE_WINDOW_SEC` after it resumes. **As built:** a job resumed after more than `STUCK_AFTER_SEC` without a worker shows `stuck` from its claim until its first batch commits (one batch).
 
 ## 7. Settings
 

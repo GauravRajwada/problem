@@ -49,8 +49,7 @@ export class JobsService {
     const { rows } = await this.db.pool.query(
       `${JOB_SELECT},
          j.filter_stage_id, j.filter_created_by, j.filter_status, j.filter_value_min, j.filter_value_max,
-         j.filter_created_from, j.filter_created_to,
-         extract(epoch FROM now() - j.updated_at)::float8 AS idle_sec
+         j.filter_created_from, j.filter_created_to
        ${JOB_FROM}
        WHERE j.reference_id = $1 AND j.workspace_id = $2`,
       [referenceId, workspaceId],
