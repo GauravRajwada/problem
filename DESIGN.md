@@ -47,6 +47,7 @@ Database restarts: every connection has an error listener, so a dropped connecti
 - Second guard, for a client that makes a new key per retry: a partial unique index allows only one active (`created` or `in_progress`) job per workspace, target and filter. It uses `NULLS NOT DISTINCT`, because unused filter fields are NULL, and a normal unique index treats two NULLs as different. A duplicate gets the running job back (`200`).
 - Concurrent duplicates: `INSERT … ON CONFLICT DO NOTHING` (no conflict target) covers both unique rules; exactly one insert wins. 20 parallel requests gave one `202`, 19 `200`, one job.
 - Where a retry can still slip through: a client that retries with a new key after the first job has finished creates a second job. Most deals are then already in the target and are not selected. But a deal that a person moved out of the filter's stage during the first job can still match a filter without a stage field, and the second job would move it. Two different filters that overlap are also two jobs; that is intended.
+- The same gap with one key: a request with key K2 that is answered with an active job J1 (same filter, other key) does not store K2. If J1 completes and the client retries K2, the retry creates a new job J2, and K2 with a different body then gets `202`, not `422`. Closing it needs K2 stored against J1, which is a data-model change (reports/code-review.md finding 5).
 
 ## 3. Concurrency on a single opportunity
 
