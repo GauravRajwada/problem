@@ -5,7 +5,7 @@ import { processBatch } from '../src/worker/batch';
 import { runSelection } from '../src/worker/selection';
 import { assertJobConsistent, createWorkspace, insertDeals, jobIdOf, prepareDatabase, scalar, Workspace } from './helpers/db';
 import { Api, expectStatus } from './helpers/http';
-import { killAll, startApi } from './helpers/procs';
+import { killAll, startApi, waitFor } from './helpers/procs';
 
 // No worker process runs in this file: the tests drive selection and batches directly.
 
@@ -195,4 +195,58 @@ test('manual move while a selection transaction is open returns without waiting'
     await sel.query('ROLLBACK').catch(() => undefined);
     sel.release();
   }
+});
+
+// Guards: FOR UPDATE on the batch's pending-item read. While another batch of the same job holds its items
+// (open transaction), a second batch waits for them, then skips them and takes the next pending items.
+// Without the item lock it would read the same items, wait on their deals, and commit an empty batch.
+test('second batch waits for the items an open batch holds, then takes the next ones', async () => {
+  const ws = await createWorkspace(pool, 'collision-item-lock');
+  const [from, target] = [ws.stages[0], ws.stages[2]];
+  await insertDeals(pool, ws, from, 100);
+  const { job } = await submitAndSelect(ws, from, target);
+
+  const x = await pool.connect();
+  const b = await pool.connect();
+  try {
+    // An in-flight batch on x: the same steps as processBatch, not committed yet.
+    await x.query('BEGIN');
+    const held = await x.query<{ id: number; opportunity_id: number }>(
+      `SELECT id, opportunity_id FROM job_items WHERE job_id = $1 AND status = 'pending'
+       ORDER BY opportunity_id LIMIT 50 FOR UPDATE`,
+      [job.id],
+    );
+    const dealIds = held.rows.map((r) => r.opportunity_id);
+    await x.query('SELECT id FROM opportunities WHERE id = ANY($1::bigint[]) ORDER BY id FOR NO KEY UPDATE', [dealIds]);
+    await x.query('UPDATE opportunities SET stage_id = $1, updated_by = $2, updated_at = now() WHERE id = ANY($3::bigint[])', [
+      target, job.created_by, dealIds,
+    ]);
+    await x.query(
+      `INSERT INTO opportunity_history (opportunity_id, stage_id, status, job_id, created_by)
+       SELECT id, $1, 'open', $2, $3 FROM unnest($4::bigint[]) AS id`,
+      [target, job.id, job.created_by, dealIds],
+    );
+    await x.query(`UPDATE job_items SET status = 'completed', updated_at = now() WHERE id = ANY($1::bigint[])`, [
+      held.rows.map((r) => r.id),
+    ]);
+    await x.query('UPDATE jobs SET total_items_completed = total_items_completed + $2 WHERE id = $1', [job.id, dealIds.length]);
+
+    const bPid = (await b.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+    const second = processBatch(b, job, 50, 10000);
+    await waitFor('second batch to wait on a lock', async () =>
+      (await scalar(pool, `SELECT count(*)::int FROM pg_stat_activity WHERE pid = $1 AND wait_event_type = 'Lock'`, [bPid])) === 1
+        ? true
+        : undefined,
+    10000, 20);
+    await x.query('COMMIT');
+    const r = await second;
+    assert.deepEqual(r, { completed: 50, skipped: 0, done: false }, 'the second batch must take the next 50 items');
+  } finally {
+    await x.query('ROLLBACK').catch(() => undefined);
+    x.release();
+    b.release();
+  }
+  await finish(job);
+  const c = await assertJobConsistent(pool, job.id, assert);
+  assert.deepEqual([c.completed, c.skipped], [100, 0]);
 });
