@@ -347,3 +347,94 @@ See rows X01 and X02. The assignment asks for a README with "what is and is not 
 2. **X01 (medium)**: README says implementation has not started, and its implemented/not-implemented table is wrong.
 3. **L1y (low)**: `health` says `slow` for the first ~5 s of a healthy job, and for the first 60 s of a stuck one. It follows the LLD formula but blurs "slow" for the user.
 4. **C13 (low)**: `GET /opportunities?stage_id=<other workspace's stage>` returns `200 []`, but LLD 4.1 says 404.
+
+---
+
+# Round 2
+
+Independent re-test on 2026-12-20, fresh context. Builder notes in `reports/` were not read (only this file). Repo HEAD `11b3562` (fix commits `0957ea4` list 404, `d8ea092` health), `git status --short` empty. Same host and Docker as round 1. Stack: `docker compose -p bsmqa2`, default settings unless a row says otherwise. Scripts and raw output: `/Users/gaurav/.claude/jobs/5ea64245/tmp/qa2/` (`r2.mjs`, `r2h.mjs`, `r2filters.mjs`, `r2kill.mjs`; round 1 `api.mjs`, `bulk.mjs`, `lib.mjs` copied and re-pointed to project `bsmqa2`; `bulk.mjs` got one change: the "late deal stays in first stage" check takes the workspace's first stage instead of a fixed `1`). Raw rows: `qa2/results.jsonl`, logs `qa2/*.out`.
+
+Workspaces (from `docker compose -p bsmqa2 logs seed`): Main `05aa9a70-…-84be6b9f656a` (db 1, 20,000), Small 1 `232808d3-…` (db 2, 2,000), Small 2 `a92ec803-…` (db 3, 2,750), Small 3 `e0743d6f-…` (db 4), Small 4 `2c82c929-…` (db 5), Small 5 `e9b1f1bb-…-39d0855334cd` (db 6, 5,000).
+
+**Result: 174 checks, 171 PASS, 1 FAIL, 2 DEFERRED.** Both round 1 code failures (C13, L1y) are fixed. The one new failure is documentation: LLD section 6 still describes the old health rate rule, and the new rule changes what a user sees for the first 10 s of a slow job.
+
+## Round 2 table
+
+| ID | Check | Expected | Actual | Result |
+|---|---|---|---|---|
+| R2-S01 | `docker compose -p bsmqa2 up -d --build` | all services start, exit 0 | `exit=0`; db healthy, migrate/seed `Exited (0)`, api `health: starting` → healthy, worker up | PASS |
+| R2-S02 | `docker wait bsmqa2-test-1` and test summary | exit 0, 0 failures | `0`; `ℹ tests 18 ℹ pass 18 ℹ fail 0 … duration_ms 16243.188966`; includes new tests "health: a newly started job is not slow; a job that stops moving is slow, then stuck" and "GET /opportunities with another workspace's stage_id is 404; own empty stage is 200"; `killed at total_items_completed=1800 of 3000` | PASS |
+| **Round 1 FAIL re-checks** | | | | |
+| R2-C13 | (was C13) `GET /opportunities?stage_id=25` (Small 2's stage) as Small 1 | 404 NOT_FOUND | `404 NOT_FOUND {"error":{"code":"NOT_FOUND","message":"stage not found"}}` | PASS |
+| R2-C14 | `GET /opportunities?stage_id=1` (Main's stage, 4,411 deals) as Small 2 | 404 NOT_FOUND, no items | `404 NOT_FOUND {"error":{"code":"NOT_FOUND","message":"stage not found"}}` | PASS |
+| R2-C15 | `GET /opportunities?stage_id=999999` (non-existent) | 404 NOT_FOUND | `404 NOT_FOUND {"error":{"code":"NOT_FOUND","message":"stage not found"}}` | PASS |
+| R2-C16 | `stage_id=9223372036854775807` | 404 or 400, never 500 | `400 VALIDATION_FAILED` | PASS |
+| R2-C17 | `stage_id=99999999999999999999` | 400 or 404, never 500 | `400 VALIDATION_FAILED` | PASS |
+| R2-C18 | own stage 24, `page_no=100000` (no own empty stage existed) | 200 `[]`, has_next false, has_previous true | `200 n=0 {"page_no":100000,"limit":50,"has_next":false,"has_previous":true}` | PASS |
+| R2-C19 | own stage 14 `limit=3` after the query rewrite | ids = DB `20004,20007,20008`, has_next true | `200 ids 20004,20007,20008 {"page_no":1,"limit":3,"has_next":true,"has_previous":false}` | PASS |
+| R2-H1 | (was L1y) Main, `{value_min:"0.00"}` → stage 9 (19,583 deals), default worker 2000 rows/s; poll `GET /jobs/{id}` every 250 ms submit → done | no `slow`; queued → progressing → done | `completed/done total=19583 c=19583 s=0; polls=39; slow polls=0; other=0`; runs: `created/queued 0.04-0.29s (2) \| in_progress/progressing 0.54-9.36s (36) \| completed/done 9.61-9.61s (1)` | PASS |
+| R2-H2 | Same check on a job long enough to pass the new 10 s guard and the 30 s window: Main `{stage_id:9}` → 8 (20,000), worker `BULK_ROWS_PER_SEC=500` (above the 200/s threshold), poll 250 ms | no `slow` | `completed/done total=20000; polls=162; slow=0`; runs: `created/queued 0.06-0.31s n=2 \| in_progress/progressing 0.56-40.31s n=159 processed 500->20000 \| completed/done 40.56s` | PASS |
+| R2-H3 | `slow` still reachable after the fix: Small 3 `{status:"open"}` → 48, worker `BULK_ROWS_PER_SEC=50 BATCH_SIZE=50`, poll 250 ms for 30 s | `slow` on every in_progress poll ≥ 11 s after the first batch | `judged polls (>=11 s after first batch)=76, slow among them=76`; runs: `created/queued 0.04s \| in_progress/progressing 0.29-9.86s n=39 processed 50->500 \| in_progress/slow 10.11-30.22s n=81 processed 550->1550` | PASS |
+| R2-D3 | LLD section 6 (contract for `health`) matches the code | rule text = `src/jobs/job-health.ts` | LLD.md line 581 still says: "newest `job_history` row that is at least `RATE_WINDOW_SEC` old … If no row is that old yet, the `in_progress` row is used." Code now ignores rows with processed = 0 when a batch row exists, falls back to the first batch row, and does not judge a rate over less than `min(10, RATE_WINDOW_SEC)` s. Visible effect (R2-H3): a job at 50 rows/s, 4× below the threshold, shows `progressing` for its first 9.86 s; by LLD section 6 it should show `slow` | **FAIL** (low, docs) |
+| X01 | (was X01) README status | — | README lines 11-17 still say "Implementation has not started" | DEFERRED (docs phase) |
+| X02 | (was X02) `BENCHMARKS.md` exists | — | `ls: BENCHMARKS.md: No such file or directory` | DEFERRED (docs phase) |
+| **Regression: endpoints (LLD 4)** | | | | |
+| A01–I05, E30–E33 | Round 1 `api.mjs` rerun unchanged against Small 1 / Small 2: `/health`, headers, `/stages`, `POST /opportunities` (12 checks), `GET /opportunities` (13, incl. C12/C13), `PUT …/stage` (12), `POST /jobs` (33: idempotent replay, 10 concurrent same key, key reuse 422, active-duplicate 200, all validation 400s, 422 stage rules), `GET /jobs/{id}` (8), `GET /jobs` (3), run to completion (3), items (5) | as in round 1 rows | `94` lines `PASS`, `0` other lines (`grep -c '^PASS' api.out` → 94; `grep -v '^PASS'` → only the `refs` line). Samples: `C13 … act: 404`; `E06 … 1 ref, statuses 200,200,200,200,200,200,200,200,200,202`; `E04 … 422 IDEMPOTENCY_KEY_REUSED`; `F05 … 404 NOT_FOUND`; `E31 … completed total=0` | PASS (94) |
+| **Regression: one bulk move per filter field (Small 5), each checked by SQL** | | | | |
+| R2-J1a–i | `status=open, value 1000..60000` → 63; worker stopped, matching deal created after submit | completes; selection = SQL; counters add up; 1 history row per moved deal; nothing outside moved; late deal not moved | `completed/done total=2076 completed=2076 skipped=0`; `2076 ids, equal=true`; history `2076\|2076\|0, set_equal=true`; outside moved `0`; status changed `0` (5000 compared); late deal `in_items=false stage=61` | PASS (9) |
+| R2-J2a–h | `created_by=8` → 70 | same | `total=102`, `102 ids, equal=true`, history `102\|102\|0`, outside `0` | PASS (8) |
+| R2-J3a–h | `status=won` → 67 | same | `total=372`, `372 ids, equal=true`, history `372\|372\|0`, outside `0` | PASS (8) |
+| R2-J4a–h | `value 200000.00..300000.50` → 65 | same | `total=275`, `275 ids, equal=true`, history `275\|275\|0`, outside `0` | PASS (8) |
+| R2-J5a–h | `created 2026-01-01T00:00:00+05:30 .. 2026-03-31T23:59:59.999Z` → 61 | same | `total=752`, `752 ids, equal=true`, history `752\|752\|0`, outside `0` | PASS (8) |
+| R2-J6a–k | `stage_id=63, status=open, value<=300000, created>=2025-08-01` → 72, worker 100 rows/s, 20 manual PUTs during the run (10 to stage 68, 10 into target) | 1919 moved + 20 skipped with correct remarks; person's stage kept; no job history row for edited deals | `total=1939 completed=1919 skipped=20`; `1939 ids, equal=true`; history `1919\|1919\|0`; `PUT statuses 200; pending at edit=1839; 37500:skipped:stage_changed: expected 63, found 68:now68`; `skipped:already_in_target`; `job history rows for edited=0` | PASS (10) |
+| **Regression: SIGKILL + restart** | | | | |
+| R2-Ka–h | Main `{stage_id:8}` (20,000) → 1, `docker compose kill -s SIGKILL worker` at ≥ 60 %, then `up -d worker` | completes; selection = SQL; counters add up; 1 history row per deal; nothing else moved | `completed/done total=20000 completed=20000 skipped=0 wall=26.79s healths=[created/queued in_progress/progressing completed/done]`; `20000 ids, equal=true`; history `20000\|20000\|0, set_equal=true`; outside `0`; status changed `0` | PASS (8) |
+| R2-Kx | While killed: GET /jobs/{id} | in_progress/waiting_for_worker; counters frozen and = DB | `killed at 12000/20000; worker after kill: worker:exited:Exited (137)`; 6 samples 1 s apart all `in_progress/waiting_for_worker c=12000 s=0 db_done\|hist=12000\|12000` | PASS |
+| R2-Ky | Resume time; attempts reset | completed; attempts 0 | `job wall-clock 26.79s incl. 6 s down; restart -> observed done ~4.3s; attempts=0` | PASS |
+| **Global invariants (SQL, after all runs)** | | | | |
+| R2-N01 | completed jobs: completed+skipped = total_items, no pending items, item count = total_items | 0 bad, 0 unfinished | `N01\|15\|0\|0\|0\|0` (15 completed, 0 bad sum, 0 pending, 0 count mismatch, 0 not completed) | PASS |
+| R2-N02 | history rows per job = total_items_completed | 0 | `N02\|0` | PASS |
+| R2-N03 | each deal's stage = its newest history row; every deal has history | 0, 0 | `N03\|0\|0\|37503` | PASS |
+| R2-N04 | each job's status/counters = newest job_history row | 0 | `N04\|0` | PASS |
+
+Counts: 10 + 94 + 51 + 10 scripted rows in `results.jsonl` (165, all `"pass":true`), plus S01, S02, N01–N04 (6 PASS), R2-D3 (FAIL), X01, X02 (DEFERRED) = 174.
+
+## Round 2 commands and key raw output
+
+```bash
+cd /Users/gaurav/Downloads/Personal/se-dev/high
+docker compose -p bsmqa2 up -d --build            # exit=0
+docker wait bsmqa2-test-1                         # 0
+docker logs bsmqa2-test-1 | tail                  # ℹ tests 18 ℹ pass 18 ℹ fail 0
+cd /Users/gaurav/.claude/jobs/5ea64245/tmp/qa2
+node r2.mjs <Main> <Small1> <Small2>              # R2-H1, R2-C13..C19
+node r2h.mjs R2-H2 <Main> 1 '{"stage_id":9}' 8 500 500 healthy
+node r2h.mjs R2-H3 <Small3> 4 '{"status":"open"}' 48 50 50 slow 30
+docker compose -p bsmqa2 up -d worker             # back to defaults (2000/500)
+node api.mjs <Small1> <Small2>                    # 94 PASS
+node r2filters.mjs <Small5>                       # R2-J1..J6
+node r2kill.mjs <Main>                            # R2-K*
+```
+
+R2-H1 full 250 ms timeline (`seconds:status/health:processed`):
+
+```
+0.04s:created/queued:0 0.29s:created/queued:0 0.54s:in_progress/progressing:2000 0.79s:in_progress/progressing:2500 …
+4.56s:in_progress/progressing:10000 … 9.36s:in_progress/progressing:19500 9.61s:completed/done:19583
+```
+
+`job_history` for that job (`seconds after created:status:processed`): `0.000:created:0 0.005:created:0 0.007:in_progress:0 0.007:in_progress:0 0.313:in_progress:500 0.336:in_progress:1000 … 9.317:in_progress:19583 9.568:completed:19583`. The job lasted 9.6 s, so under the new code its rate was never judged (guard 10 s); R2-H2 is the run that exercises the rate path for a healthy job.
+
+R2-H3 timeline (every 4th poll): `0.04s:queued:0 1.05s:progressing:50 … 9.10s:progressing:450 10.11s:slow:550 … 30.22s:slow:1550`.
+
+## Round 2 notes
+
+- Harness incident, no product effect: a first launch of the filter script was named `r2bulk.mjs`, which ends in `bulk.mjs`, so `bulk.mjs`'s own main block also ran, with a wrong workspace argument. Its 6 rows (J1a–J6a, all `404 WORKSPACE_NOT_FOUND` on submit; the script then crashed before its own checks ran) were removed from `results.jsonl`; `select count(*) from jobs where workspace_id=6` was `0` afterwards, and it had stopped the worker, which was restarted with default settings (`2000/500` read back) before the real run. The script was renamed `r2filters.mjs`.
+- New behaviour from the health fix, by design of commit `d8ea092`: any job's rate is not judged until 10 s after the base row, so a job that is really slow (R2-H3) or blocked from its first batch shows `progressing` for up to ~10 s. `stuck` (after `STUCK_AFTER_SEC`) is checked before the rate and is not affected. The `stuck` scenario (round 1 K04, 85 s row lock) was not re-run in round 2.
+- Round 1 L1/L2 (500k large seed, 50k move, latency probes) and the two-worker run (M01, M02) were not re-run; the fixes touch only `opportunities.service.ts` list and `job-health.ts`.
+- Kill-and-resume wall-clock 26.79 s includes the 6 sampling seconds plus the SQL and `compose up` time; resumed job reached `done` about 4.3 s after `up -d worker` returned.
+
+## Round 2 failures by severity
+
+1. **R2-D3 (low, docs)**: LLD section 6 rate rule no longer matches `job-health.ts`. Update the LLD (base row choice and the `min(10 s, RATE_WINDOW_SEC)` guard) and state the trade-off: a really slow job reads `progressing` for its first ~10 s.
+2. X01, X02: DEFERRED (docs phase).
