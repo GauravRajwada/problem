@@ -1,69 +1,72 @@
 # Bulk Stage Move — Design
 
-The job: move every deal that matches a filter (stage, owner, status, value range, date range) to one target stage, in the background, safely. Details of tables and endpoints are in `LLD.md`.
+The job: move every deal that matches a filter (stage, owner, status, value range, date range) to one target stage, in the background, safely. Tables and endpoints are in `LLD.md`; measured numbers are in `BENCHMARKS.md`.
 
 ## 1. How the job is chunked and how it survives a restart
 
 The job runs in two steps.
 
-1. Selection. The first statement marks the job `in_progress`; if another job of the workspace is running, the database refuses it in about 1 ms, before any deal is read. Then one `INSERT … SELECT` copies every matching deal into `job_items` with the deal's stage at that moment (`from_stage_id`), and sets `total_items`, in the same transaction. If more than 50,000 deals match, the transaction rolls back and the job fails with `too_many_matches`; nothing is moved. The selection either fully happens or not at all, so it needs no resume logic. It does not lock deals for update. The foreign key from `job_items` only takes PostgreSQL's light key-share lock on each selected deal until the selection commits.
-2. Batches. Each batch is one transaction: take and lock the next 500 `pending` items, lock those deals in id order, move the ones still in `from_stage_id`, write history, mark the items (only while still `pending`), add the counts PostgreSQL returns to the job counters, commit.
+1. Selection. The first statement marks the job `in_progress`; if another job of the workspace is running, the database refuses it in about 1 ms, before any deal is read. Then one `INSERT … SELECT` copies every matching deal into `job_items` with the deal's stage at that moment (`from_stage_id`), and sets `total_items`, in the same transaction. Over 50,000 matches, it rolls back and the job fails with `too_many_matches`; nothing is moved. All or nothing, so no resume logic. It takes only key-share locks on deals (through the `job_items` foreign key). 763 ms for about 46,000 deals.
+2. Batches. Each batch is one transaction: take and lock the next 500 `pending` items in `opportunity_id` order, lock those deals in the same order, move the ones still in `from_stage_id`, write history, mark the items (only while not yet final), add the counts PostgreSQL returns to the job counters, commit. Unpaced, a batch takes 15–18 ms.
 
-There is no cursor column. The "cursor" is `job_items.status = 'pending'`, and it is committed in the same transaction as the moves. A worker killed at 30,000 of 50,000 loses at most the open batch, which rolls back completely. The next worker continues with the first `pending` item.
+There is no cursor column. The cursor is `job_items.status = 'pending'`, committed in the same transaction as the moves. A worker killed at 30,000 of 50,000 loses at most the open batch, which rolls back completely. The next worker continues with the first `pending` item.
 
 "Correct" after a resume means:
 
 - every item has a final status;
-- every moved deal has exactly one history row for this job (enforced by a unique rule);
-- `total_items_completed + total_items_skipped = total_items`.
+- every moved deal has exactly one history row for this job (enforced by a unique index);
+- `total_items_completed + total_items_skipped = total_items`;
+- no deal outside the job changed.
 
-There is no item-level `failed`. A batch is one transaction, so an error on any deal rolls back the whole batch and the job retries it; a job that keeps failing ends `failed` as a whole (below).
+Measured with SIGKILL at about 61 % and the worker down 5 s: the job completed 14.48 s after the kill, and all of these held in 3 of 3 runs (`BENCHMARKS.md`, "Kill and resume").
 
-While the job is half done, the user sees `in_progress`, the counters, and `health = waiting_for_worker` until a worker takes it back (within 5 s). `GET /jobs/{id}/items?status=pending` lists exactly the deals not yet handled.
+There is no item-level `failed`: an error rolls back the whole batch and the job retries it.
 
-If the job ends `failed` (too many matches, or 5 claims in a row that ended badly), the work already done stays done, the rest stays `pending`, and the `remark` says why. The user can submit again with a new key; deals already in the target are not selected again.
+Half done, the user sees `in_progress`, the committed counters, and `health = waiting_for_worker` until a worker takes it back; `GET /jobs/{id}/items?status=pending` lists exactly the deals not yet handled. A failed job keeps its done work, the rest stays `pending`, and `remark` says why; resubmitting with a new key does not select deals already in the target.
 
-`health` tells the states apart, checked in a fixed order: `failed` (status), `waiting_for_worker` (no worker holds the lock), `stuck` (lock held, no commit for 60 s), `slow` (lock held, rate over the last 30 s below 200 items/s), `progressing`. The rate uses a recent window, not the lifetime average, so a job that stops moving does not keep showing `progressing`.
+`health` tells the states apart, first match wins: `done`, `failed`, `queued`, `waiting_for_worker` (no worker holds the lock), `stuck` (lock held, no commit for 60 s), `slow` (lock held, recent rate below 200 items/s), `progressing`. The rate is measured from the first batch commit (not the selection), over the last 30 s once the job is older, so a job that stops moving does not keep showing `progressing`. It is not judged in the first 10 s: before that rule a healthy new job showed `slow` for its first seconds.
 
-The index that makes chunking cheap is `job_items (job_id, id) WHERE status = 'pending'`. It holds only unfinished items, so "next 500" costs the same at item 1 and at item 49,500. It is confirmed in the index review after the first benchmark.
+**The index that makes chunking cheap** is `job_items_pending ON job_items (job_id, opportunity_id) WHERE status = 'pending'` (migration 002). It has the same key and order as the "next 500 pending" query, and it holds only unfinished items, so the read costs the same at the first item and the last: 0.17 ms at 0 % and 1.9 ms at 90 % progress, against 8.6 ms at 90 % without it. The order is `opportunity_id`, not item id, so items are taken in the same order as the batch locks their deals (by deal id). An index on `(job_id, id)`, the shape first planned here, would not serve this `ORDER BY`; the planner ignored it.
 
-Worker ownership uses a PostgreSQL advisory lock on the job id, held by the worker's connection. A crash closes the connection and releases the lock at once. A frozen worker keeps the lock, so no second worker can run the same job; connection timeouts (60 s) end that state. This replaces lease columns and fencing logic.
+Worker ownership is a PostgreSQL advisory lock on the job id, held by the worker's connection. A crash releases it at once (QA saw `waiting_for_worker` 0.04 s after the kill). A frozen worker keeps it until the slot connection's 60 s idle timeouts.
 
-The lock is not the only guard. The batch locks its `job_items` rows and updates them only while `pending`, and counts only the rows PostgreSQL says it changed. So even if two workers ever ran the same job (for example after a lock leaked through a reused connection), a deal is moved once and the counters cannot pass the total. The unique index on `opportunity_history (job_id, opportunity_id)` is the last backstop. A connection that had any error is destroyed, never returned to the pool.
+The lock is not the only guard. The batch locks its `job_items` rows, updates them only while not final, and counts only the rows PostgreSQL says it changed, so two workers on one job still move each deal once (tested). The unique index on `opportunity_history (job_id, opportunity_id)` is the backstop. A connection that had any error is destroyed, never pooled.
 
-A job that kills its worker every time would be retried forever. `jobs.attempts` counts claims in a row that did not end cleanly; it is raised at claim and reset at every clean end. Above 5, the job fails with `attempts_exceeded`.
+`jobs.attempts` counts claims in a row with no committed progress: a claim raises it; a committed selection or batch, or a clean turn end, resets it. Above 5, the job fails with `attempts_exceeded`. Resetting on every commit matters: when it reset only at a clean turn end, QA saw a job 21,000 of 41,845 done fail after 5 crashes. Now crashes never fail a job that makes progress, and a poison batch still fails after 5 claims (16.6–17.5 s in QA).
+
+Stale statistics were a trap: after any earlier job, the planner walked every pending item on each batch's item update; on a new database it scanned the table. The update is now written so it cannot use the partial index, with seq scans off for that one statement: 2.30–2.36 ms per 500 items with any statistics. Off for the whole batch made the deal update slower (a cached foreign-key plan).
+
+Database restarts: every connection has an error listener, so a dropped connection fails the query in flight instead of crashing the process; the next claim continues the job, and `LISTEN` reconnects with backoff. Compose also restarts `api` and `worker`. QA restarted the database mid-job: no process restarted, and the job completed with every invariant intact.
 
 ## 2. Idempotency
 
 - Key: a UUID the client creates once per user action and sends in `Idempotency-Key`. It resends the same key on every retry.
-- Stored: `jobs.idempotency_key` (type `uuid`), unique per workspace, in PostgreSQL. It survives restarts because it is in the database, not in memory.
-- Protects: creating a second job for the same action. Same key and same body returns the first job (`200`). Same key and a different body is refused (`422`).
-- The filter is stored as typed columns, not JSON, so "same body" is a comparison of real values: `"1000"` equals `"1000.00"`, and a time in `+05:30` equals the same instant in `Z`. No hash, no text normalisation to get wrong.
-- Second guard, for a client that makes a new key per retry: a partial unique index allows only one active (`created` or `in_progress`) job per workspace, target and filter. It uses `NULLS NOT DISTINCT`, because filter fields that are not used are NULL, and a normal unique index treats two NULLs as different. A duplicate gets the running job back (`200`).
-- Concurrent duplicates: `INSERT … ON CONFLICT DO NOTHING`, with no conflict target, covers both unique rules and lets exactly one insert win.
+- Stored: `jobs.idempotency_key` (`uuid`), unique per workspace, in PostgreSQL. It survives restarts because it is in the database, not in memory.
+- Protects: a second job for the same action. Same key and body → the first job (`200`); same key, different body → `422`.
+- The filter is stored as typed columns, not JSON, so "same body" compares real values: `"1000"` equals `"1000.00"`, and a time in `+05:30` equals the same instant in `Z`. No hash, no text normalisation to get wrong.
+- Second guard, for a client that makes a new key per retry: a partial unique index allows only one active (`created` or `in_progress`) job per workspace, target and filter. It uses `NULLS NOT DISTINCT`, because unused filter fields are NULL, and a normal unique index treats two NULLs as different. A duplicate gets the running job back (`200`).
+- Concurrent duplicates: `INSERT … ON CONFLICT DO NOTHING` (no conflict target) covers both unique rules; exactly one insert wins. 20 parallel requests gave one `202`, 19 `200`, one job.
 - Where a retry can still slip through: a client that retries with a new key after the first job has finished creates a second job. Most deals are then already in the target and are not selected. But a deal that a person moved out of the filter's stage during the first job can still match a filter without a stage field, and the second job would move it. Two different filters that overlap are also two jobs; that is intended.
 
 ## 3. Concurrency on a single opportunity
 
 - Manual move: `SELECT … FOR NO KEY UPDATE` on the deal, then update and write history, in one transaction. Two manual moves at once run one after the other; the last one wins and both are in history.
-- Why `FOR NO KEY UPDATE` and not `FOR UPDATE`: it is the lock PostgreSQL itself uses for an `UPDATE` that does not change a key, and `stage_id` is not a key. The selection's insert into `job_items` takes a key-share lock on every selected deal through the foreign key. `FOR UPDATE` conflicts with that lock, so a manual move would wait until the whole selection commits. `FOR NO KEY UPDATE` does not conflict with it, and still blocks other moves of the same deal. The batch uses the same lock.
-- Job vs manual move: the job moves a deal only if its stage still equals `from_stage_id`. The batch locks its deals in id order, so the two never interleave on one row.
+- Why `FOR NO KEY UPDATE` and not `FOR UPDATE`: it is the lock PostgreSQL itself takes for an `UPDATE` that does not change a key. The selection's insert into `job_items` takes a key-share lock on every selected deal through the foreign key. `FOR UPDATE` conflicts with that lock, so a manual move would wait for the whole selection (shown: 3 s lock timeout with `FOR UPDATE`, 0.6 ms with `FOR NO KEY UPDATE`). The batch uses the same lock.
+- Job vs manual move: the job moves a deal only if its stage still equals `from_stage_id`, checked under the same row lock.
 
 | Manual move happens | Result |
 |---|---|
 | Before selection | The selection sees the new stage |
-| During selection | Not blocked; the selection only holds key-share locks. If it commits first, the job sees the deal in its old stage and the batch later reports `stage_changed` |
-| After selection, before its batch | Item `skipped`, remark `stage_changed`; the person's stage stays. A person's choice is not an error, so it is not counted as a failure |
-| During its batch | Waits a few milliseconds for the row lock, then applies; the person's choice is final |
+| During selection | Not blocked. If the selection commits first, the batch later reports `stage_changed` |
+| After selection, before its batch | Item `skipped`, remark `stage_changed`; the person's stage stays. Not counted as a failure |
+| During its batch | Waits for the row lock (one batch, 15–18 ms unpaced), then applies; the person's choice is final |
 | After its batch | A normal move |
 
-The latest human action always wins. Known gap: a deal moved A → B → A by hand passes the check and is moved.
+The latest human action always wins. Under load the worst manual move during a paced job was 27.2 ms. Known gap: a deal moved A → B → A by hand passes the check and is moved.
 
 ## 4. Snapshot or live set
 
-We use a snapshot: the deal ids saved at selection time. Deals created after the job was submitted are excluded. Deals that leave the filter afterwards are re-checked by stage at move time.
-
-The snapshot is taken when a worker starts the job, not at submit. A job that waits behind another job of its workspace selects later, so it sees the deals as they are then, minus deals created after submit.
+We use a snapshot: the deal ids saved at selection time, which is when a worker starts the job, not at submit. Deals created after submit are excluded. Deals that leave the filter afterwards are re-checked by stage at move time.
 
 Why: the total stays fixed, so progress is honest and "done" is provable. With a live set, the total changes while the job runs and resume has no fixed end.
 
@@ -73,43 +76,49 @@ Consequence: a deal that starts matching the filter after selection is not moved
 
 | Mechanism | Protects |
 |---|---|
-| One `in_progress` job per workspace (unique rule) | The same workspace from parallel bulk load |
+| One `in_progress` job per workspace (unique index) | The same workspace from parallel bulk load |
 | Claim query leaves out waiting jobs that cannot start | Other workspaces from a pile of queued jobs in one workspace |
 | Fixed worker slots; a job gives its slot away every 20 batches | Other workspaces from one large job |
-| Token bucket per job (`BULK_ROWS_PER_SEC`). Only one job runs per workspace, so it is in effect a per-workspace limit | Database load and interactive latency |
+| Token bucket per job (`BULK_ROWS_PER_SEC`, 2,000). One running job per workspace makes it a per-workspace limit | Database load and interactive latency |
 | Separate connection pools for API and worker | API connections are never used by bulk work |
 | Short batches and `lock_timeout` | A manual move waits at most one batch for a row |
+| Indexes that scope every interactive query to its workspace | A small workspace does not pay for a large one. Before `(workspace_id, stage_id, id)`, a small workspace's list scanned all 537,500 deals |
+
+Measured at a fixed 736 + 350 req/s during a paced job: p95 / p99 3.2 / 5.6 ms in the same workspace and 3.0 / 5.3 ms in another, against 3.2 / 6.5 and 3.0 / 6.4 ms with no job. No measurable effect in either.
 
 The holes:
 
-- All workspaces share one database server's CPU, memory and disk. A heavy job in workspace A still makes workspace B a little slower. We measure this ("p95/p99 in a different workspace" in `BENCHMARKS.md`). Separate databases per large tenant would remove it.
-- The token bucket lives in worker memory. A restart, or a turn taken by another worker process, starts with a full bucket, so the job can run one burst above the rate. With `WORKER_SLOTS` jobs of different workspaces running at once, the total load is up to `WORKER_SLOTS × BULK_ROWS_PER_SEC`; there is no global cap.
+- One shared API process: about 106 % of one core at about 3,900 req/s. A noisy tenant's requests slow every tenant (the bulk job cannot; it runs in the worker).
+- One shared database server. With pacing off, a job adds about +1 ms p95 for about 3 s in both workspaces.
+- The token bucket lives in worker memory and starts full after a restart (4 batches in 55 ms). There is no global cap: total bulk load is up to `WORKER_SLOTS × BULK_ROWS_PER_SEC` per worker process.
 
 ## 6. What breaks at 10× (500,000-deal move, 20M deals in the workspace)
 
-Today a 500,000-deal move is refused with `too_many_matches` (cap: 50,000). Raising `MAX_JOB_ITEMS` to allow it shows what fails.
+Today a 500,000-deal move is refused (cap: 50,000). Raising `MAX_JOB_ITEMS`, the first to fail is the selection: one transaction that inserts every item. Of its 763 ms for 46,000 deals, about 590–620 ms is two foreign-key checks per inserted row; the read itself is 14–18 ms. At 500,000 that is about 8–9 s in one transaction (extrapolated, not measured), with a burst of disk writes and a slow start.
 
-First to fail: the selection statement. It reads the whole workspace and inserts 500,000 rows in one transaction. That is a long transaction, a burst of disk writes, and a slow start for the job.
+Fix: page the selection by deal id (5,000 at a time, resume from the largest selected `opportunity_id`), and check the job's own foreign key once instead of per row. The read is already indexed by `(workspace_id, stage_id, id)`.
 
-Fix: run the selection in pages of 5,000 deals by id (resume from the largest selected `opportunity_id`), and add `opportunities (workspace_id, stage_id, id)` so filters with a stage do not scan the workspace.
+Measured to hold: the batch's cost does not grow with job size. On a 465,330-item job with stale statistics, the item update's scan takes 0.28 ms on the first batch, where the earlier statement took 76 ms.
 
 Next to fail:
 
-- `job_items` and the history tables grow by about a million rows per large job. Add retention or partition by month.
-- One `in_progress` job per workspace means a 500,000-deal job blocks every other bulk job in that workspace for a long time.
+- Duration. At 2,000 rows/s, 500,000 deals take 250 s, and one running job per workspace blocks every other bulk job there for that long.
+- `job_items` and the history tables grow by about a million rows per large job, never trimmed. Add retention or partition by month.
+- At 20M deals, `OFFSET` paging on a big stage costs more per page; keyset paging fixes it.
 
 ## 7. Another week, ranked
 
-1. Paged selection (section 6), so large jobs start fast and the 50,000 cap can be raised.
+1. Paged selection without per-row FK checks (section 6), so large jobs start fast and the cap can be raised.
 2. Cancel endpoint.
-3. Token bucket state in the database, plus one global cap across workspaces, so a restart cannot burst and total bulk load is bounded.
-4. Adaptive pacing: slow the token bucket when API p95 rises.
-5. Retention for `job_items` and history.
-6. Real auth for `X-User-Id`.
-7. Metrics (rate, queue length, lock waits) exported for monitoring.
+3. Several API processes and a per-workspace request limit: the API process is the measured ceiling and the isolation hole above the database.
+4. Token bucket state in the database, plus one global cap across workspaces.
+5. API connect and statement timeouts, and `503` for "database unavailable": today a paused database makes calls wait (10.17 s in a 10 s pause), and a stopped one returns `500`.
+6. Adaptive pacing: slow the token bucket when API p95 rises.
+7. Retention for `job_items` and history.
+8. Real auth for `X-User-Id`, and metrics (rate, queue length, lock waits).
 
 ## 8. Choices not made
 
-- No Redis or Kafka queue. The job state must live in PostgreSQL anyway. A queue would add a second write that can disagree with the database. Any queue also needs a timer for dead workers.
-- No Redis cache. The workspace lookup is cached in memory per API process; the mapping never changes. Redis is the next step only when many API servers need one shared cache.
-- No keyset paging. Lists use `page_no` and `limit` with `OFFSET`, because the brief asks only for simple pagination. The known cost: while a job moves deals, pages of a stage can skip or repeat a deal, and a very large `page_no` is a slow scan. Keyset paging (`id > last_id`) fixes both and is the next step if lists matter.
+- No Redis or Kafka. Job state must live in PostgreSQL anyway; a queue adds a second write that can disagree with it. The workspace lookup is cached in memory per API process.
+- No `ANALYZE` after the selection for stale statistics: its lock serialises selections across workspaces, and it still depends on a sample.
+- No keyset paging. `OFFSET` paging, because the brief asks for simple pagination. The cost: while a job runs, a stage's pages can skip or repeat a deal, and deep pages are slower.
