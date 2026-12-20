@@ -4,6 +4,7 @@ import { rollbackQuietly, updateJob } from './job-write';
 export type SelectionResult = 'selected' | 'completed_empty' | 'too_many' | 'busy_workspace';
 
 // Timestamps travel as text so microseconds survive (a JS Date keeps only milliseconds).
+// created_to names a millisecond (the API's precision) and covers all of it.
 const FILTERS: Array<[column: string, clause: string]> = [
   ['filter_stage_id', 'o.stage_id = $?::bigint'],
   ['filter_created_by', 'o.created_by = $?::bigint'],
@@ -11,7 +12,7 @@ const FILTERS: Array<[column: string, clause: string]> = [
   ['filter_value_min', 'o.value >= $?::numeric'],
   ['filter_value_max', 'o.value <= $?::numeric'],
   ['filter_created_from', 'o.created_at >= $?::timestamptz'],
-  ['filter_created_to', 'o.created_at <= $?::timestamptz'],
+  ['filter_created_to', `o.created_at < $?::timestamptz + interval '1 millisecond'`],
 ];
 
 /** LLD 5.2. Does not take or release the advisory lock. On an unexpected error it rolls back and rethrows. */
