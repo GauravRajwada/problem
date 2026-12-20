@@ -43,7 +43,7 @@ docker compose up
 In order, this:
 
 1. starts `db` (PostgreSQL 16) and waits for it to be healthy;
-2. runs `migrate` (applies `migrations/001_init.sql` and `002_speed_indexes.sql`);
+2. runs `migrate` (applies `migrations/001_init.sql`, `002_speed_indexes.sql` and `003_jobs_list_index.sql`);
 3. runs `seed --size small` and starts `api` and `worker` (both wait for `migrate`);
 4. runs `test` after the seed: the full test suite against its own database `bulk_test` on the same server, with its own API and worker processes.
 
@@ -329,7 +329,7 @@ From the QA and performance reports. None breaks the job's correctness; every QA
 | One API process | It is the throughput ceiling: about 106 % of one core at about 3,900 req/s in a closed loop. A noisy tenant can fill it | 04 section 5 |
 | `OFFSET` paging | Deep pages cost more (about 2 ms at page 200 of a large stage). While a job runs, a stage's pages can skip or repeat a deal | 04 section 5, DESIGN 8 |
 | A → B → A gap | A deal a person moved away and back before its batch is moved by the job | DESIGN 3 |
-| Plain `CREATE INDEX` in migration 002 | Fine for a new database. On a live one it blocks writes during the build; use `CREATE INDEX CONCURRENTLY` by hand first | fixes-perf-1 section 9 |
+| Plain `CREATE INDEX` in migrations 002 and 003 | Fine for a new database. On a live one it blocks writes during the build; use `CREATE INDEX CONCURRENTLY` by hand first | fixes-perf-1 section 9 |
 | Selection foreign-key checks | About 590–620 ms of the 0.76 s selection is two FK checks per inserted item. Accepted at 50,000; first to grow at 10× | fixes-perf-1 section 6, fixes-perf-2 section 4 |
 | Health refinements | A job blocked from its first batch shows `progressing` for up to 10 s. A job resumed after a long pause can show `slow` for up to about 30 s | fixes-phase3 |
 | Second worker container | With jobs ≤ the first container's slots, a second container may claim nothing (correct, no load spreading) | 02 round 2 D |
@@ -342,7 +342,7 @@ From the QA and performance reports. None breaks the job's correctness; every QA
 .
 ├── docker-compose.yml  Dockerfile  package.json  tsconfig.json
 ├── README.md  DESIGN.md  LLD.md  BENCHMARKS.md
-├── migrations/      001_init.sql (schema + correctness indexes), 002_speed_indexes.sql
+├── migrations/      001_init.sql (schema + correctness indexes), 002_speed_indexes.sql, 003_jobs_list_index.sql
 ├── src/
 │   ├── main.ts  app.module.ts          API process
 │   ├── worker.ts  worker.module.ts     worker process

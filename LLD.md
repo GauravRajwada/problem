@@ -198,6 +198,8 @@ The three `CREATE UNIQUE INDEX` lines in the schema stay. They are correctness r
 
 They are plain `CREATE INDEX`, because the migrator runs each file in a transaction. On a live database, build them by hand with `CREATE INDEX CONCURRENTLY` first.
 
+**As built:** `migrations/003_jobs_list_index.sql` adds `jobs_workspace_id_id ON jobs (workspace_id, id)` for `GET /jobs` (4.8). With 300,000 jobs in 200 workspaces, an empty workspace's list walked `jobs_pkey` backwards over every job: 16.25 → 0.06 ms (`reports/fixes-code-review.md` 11).
+
 ## 4. API contract
 
 ### 4.1 Conventions
@@ -692,7 +694,7 @@ The SIGKILL resume test also checks `waiting_for_worker` while the worker is dow
 
 ## 9. Folder layout
 
-The repository root is the `high/` folder. `problem.pdf` stays out of git. **As built:** see `README.md` "Repository layout"; in addition `migrations/` holds `001_init.sql` and `002_speed_indexes.sql`, `src/worker/` also has `job-write.ts`, `listener.ts` and `log.ts`, `test/` has 9 files and `helpers/`, and `reports/` holds the build, QA and performance reports.
+The repository root is the `high/` folder. `problem.pdf` stays out of git. **As built:** see `README.md` "Repository layout"; in addition `migrations/` holds `001_init.sql`, `002_speed_indexes.sql` and `003_jobs_list_index.sql`, `src/worker/` also has `job-write.ts`, `listener.ts` and `log.ts`, `test/` has 9 files and `helpers/`, and `reports/` holds the build, QA and performance reports.
 
 ```text
 high/
@@ -718,7 +720,7 @@ None changes a table, a column, a path, a header, a response shape or an error c
 
 | Section | Original | As built | Reason | Evidence |
 |---|---|---|---|---|
-| 3.5 | No speed indexes | Four indexes in migration 002 | Each measured: stage list, pending read, item list, health base | `reports/fixes-perf-1.md` |
+| 3.5 | No speed indexes | Four indexes in migration 002, one in 003 | Each measured: stage list, pending read, item list, health base, job list | `reports/fixes-perf-1.md`, `reports/fixes-code-review.md` |
 | 4.2 | `GET /health` → `200` | No headers; `503` when the database is down | It is the compose health check | `reports/build-api.md` 20 |
 | 4.5 | `WHERE … ORDER BY id LIMIT OFFSET` | Stage row `LEFT JOIN LATERAL` the page | Another workspace's stage returned `200 []`; contract says `404` | `reports/fixes-phase3.md` C13 |
 | 4.7 | Idempotency steps first | Stage checks (422) before step 1 | Build choice: validate before any write. Side effect stated in 4.7 | `reports/build-api.md` 14 |
