@@ -49,14 +49,14 @@ In order, this:
 
 `api` and `worker` keep running, so the attached `docker compose up` does not return by itself; stop it with Ctrl+C. `migrate`, `seed` and `test` exit. `up` builds the image only when it does not exist yet; after a code change use `docker compose up --build`.
 
-**Test result.** The `test` container's exit code is the result (0 = all passed). The suite has 31 tests and takes about 30 s (28.5 s locally after the code-review fixes). With the image already built, `up` took 8.4 s and the test container finished 16 s later. The first build also downloads base images and npm packages; I did not time that from an empty cache.
+**Test result.** The `test` container's exit code is the result (0 = all passed). The suite has 34 tests and takes about 35 s (35.3 s locally after the regression fixes). After the regression fixes, `up -d --build` took 12.6 s and the suite ran 34.9 s in the test container. The first build also downloads base images and npm packages; I did not time that from an empty cache.
 
 To run detached and read the result:
 
 ```bash
 docker compose up -d --build
 docker wait $(docker compose ps -aq test)       # prints the exit code; 0 = pass
-docker compose logs test | grep -E 'ℹ (tests|pass|fail)'   # ℹ tests 21 / ℹ pass 21 / ℹ fail 0
+docker compose logs test | grep -E 'ℹ (tests|pass|fail)'   # ℹ tests 34 / ℹ pass 34 / ℹ fail 0
 ```
 
 **Ports.** API on `http://localhost:3000`. PostgreSQL is not published to the host. Use `docker compose exec db psql -U postgres -d bulk`.
@@ -103,17 +103,17 @@ docker rm -f bsm-test-pg
 
 Without `TEST_DATABASE_URL`, the tests use `postgres://postgres:postgres@localhost:55432/bulk_test`. Tests run one file at a time (`--test-concurrency=1`): their workers claim jobs of any workspace in the shared database.
 
-What the tests cover (31 tests, 10 files in `test/`):
+What the tests cover (34 tests, 10 files in `test/`):
 
 | Area | Tests |
 |---|---|
 | Idempotency | Same key replay; 10 concurrent same-key requests; same key with a different body → 422; `"1000"` vs `"1000.00"` and two offsets of one instant are the same job; new key while the same filter is active → same job; same filter after completion → new job; same key and body after completion → `200`, same job |
 | Resume | SIGKILL the worker at about 60 %, a new worker finishes, every invariant holds; SIGKILL more than `MAX_ATTEMPTS` times, each after a committed batch: the job still completes; two workers × 3 slots on one job: one lock holder at a time, health `progressing` |
 | Collision | Two workers on one job: counters exact, no double history; manual move after selection → `stage_changed`; manual move into the target → `already_in_target`; manual move while a selection is open does not wait; a second batch waits for the items an open batch holds, then takes the next ones; the previous `enable_seqscan` is restored |
-| Limits | Over `MAX_JOB_ITEMS` → `too_many_matches`, nothing moved; a batch that always errors → `attempts_exceeded`; a setting at 0 or a rate pause ≥ 60 s stops the worker at start |
+| Limits | Over `MAX_JOB_ITEMS` → `too_many_matches`, nothing moved; a batch that always errors → `attempts_exceeded`; a setting at 0 or a rate pause ≥ 60 s stops the worker at start; a bad worker setting does not stop the API |
 | Ordering | A second job in a workspace waits until the first finishes; a deal created after submit is not moved |
 | Isolation | Workspace B's calls succeed during workspace A's job; another workspace's stage in the deal list → 404; a filter without `stage_id` selects only the job's workspace |
-| Other | Health: a new job is not `slow`, a stopped job is `slow` then `stuck`; `created_to` covers its whole millisecond; a date past year 9999 in UTC → 400; NUL byte in a name → 400; a job lock on id 727274 does not block migrate; a deal locked outside the worker does not hold the slot (`lock-wait`) |
+| Other | Health: a new job is not `slow`, a stopped job is `slow` then `stuck`; `created_to` covers its whole millisecond; a date past year 9999 in UTC → 400; NUL byte in a name → 400; a job lock on id 727274 does not block migrate; a deal locked outside the worker does not hold the slot, in a batch or in the selection, and a job it blocks shows `stuck` after `STUCK_AFTER_SEC` (`lock-wait`) |
 
 `reports/build-tests.md` lists which guards were proved by removing them (mutation) and which were not.
 
@@ -313,7 +313,7 @@ Single scenarios and method: `BENCHMARKS.md` "How to reproduce".
 | Bulk stage move job: submit, progress, health, item list, job list | Board or summary views, per-stage counts (out of scope) |
 | Idempotent submit, resume after crash, snapshot selection, collision rules | Events to other systems, deployment, CI, Kubernetes (out of scope) |
 | Token bucket pacing, slot rotation, one running job per workspace | Cancel endpoint |
-| Seed (small and large), 21 end-to-end tests, benchmark harness | Data retention for `job_items` and history |
+| Seed (small and large), 34 end-to-end tests, benchmark harness | Data retention for `job_items` and history |
 | Recovery from a database restart (`restart: unless-stopped`, connection error handling) | Global cap on bulk load across workspaces; multi-process API |
 
 ## Known limitations
@@ -362,7 +362,7 @@ From the QA and performance reports. None breaks the job's correctness; every QA
 ├── scripts/
 │   ├── migrate.ts  seed.ts
 │   └── bench/       benchmark harness (run.mjs, run-all.sh, load, openloop, explain, summarize)
-├── test/            31 end-to-end tests + helpers
+├── test/            34 end-to-end tests + helpers
 └── reports/         build, QA and performance reports
 ```
 

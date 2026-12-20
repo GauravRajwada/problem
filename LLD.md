@@ -684,7 +684,7 @@ Defaults are starting points; the benchmark sets the final values.
 | Deal created after submit | Not moved | `created_at <= job.created_at` |
 | Job in workspace A, API calls in workspace B | B's requests succeed during A's job | Worker slots, separate pools |
 
-**As built:** 31 tests in 10 files (`test/`): 16 tests for the 15 rows above, plus 15 added with the fixes and the code review (`reports/fixes-code-review.md`), each seen failing without its fix or guard:
+**As built:** 34 tests in 10 files (`test/`): 16 tests for the 15 rows above, plus 18 added with the fixes, the code review and the regression fixes (`reports/fixes-code-review.md`, `reports/fixes-regression.md`), each seen failing without its fix or guard:
 
 | Test | Proves |
 |---|---|
@@ -702,6 +702,9 @@ Defaults are starting points; the benchmark sets the final values.
 | Same key and body after the job completed | `200`, same `reference_id`, one job |
 | An open batch holds items, a second batch runs | The second waits, then takes the next items |
 | Session `enable_seqscan = off` | Still `off` for the batch's job counter update |
+| Deal locked `FOR UPDATE` after selection, `STUCK_AFTER_SEC=5` | Health `stuck` within a bound while held (lock-wait turns do not reset it); completes after release |
+| Deal locked `FOR UPDATE` before submit, one slot | The selection gives the slot away: another workspace's job completes, the held job stays `created` without using attempts, then completes after release |
+| API with bad worker-only settings | Starts and serves `/health` |
 
 The SIGKILL resume test also checks `waiting_for_worker` while the worker is down, and the `pending` item list.
 
@@ -745,5 +748,8 @@ None changes a table, a column, a path, a header, a response shape or an error c
 | 5.3 step 6 | `UPDATE … FROM unnest(…) … status = 'pending'` | Single-table update by id, `status NOT IN ('completed','skipped')`, `enable_seqscan` off for that statement | Plan depended on `job_items` statistics: about 3 s per batch after an earlier job; a 76 ms scan per early batch at 465,330 items | `reports/fixes-perf-1.md` 2, `reports/fixes-perf-2.md` 3 |
 | 5.4 | Lock-timeout retry on the same connection | Retried on the same connection, destroyed at turn end; slot waits for a wake-up after other errors | Strict reading of 5.1 step 7; no hot retry loop | `reports/build-worker.md` 5, 7 |
 | 5.4 | Token bucket | Capacity `max(BULK_ROWS_PER_SEC, BATCH_SIZE)` | A batch larger than the rate must still fit | `reports/build-worker.md` 8 |
+| 5.2 | No `lock_timeout` in the selection | `LOCK_TIMEOUT_MS`; a lock conflict rolls back and gives the turn away like a batch's lock wait | An outside `FOR UPDATE` taken before submit held the slot while held | `reports/fixes-regression.md` 2, `reports/07-regression-after-review.md` X-01 |
 | 6 | Base row = newest row ≥ window old, else the `in_progress` row | Ignore processed = 0 rows once a batch committed; base on the first batch commit; judge only after `min(10 s, RATE_WINDOW_SEC)` | A healthy new job showed `slow` for its first seconds | `reports/fixes-phase3.md`, `reports/01-functional-test.md` L1y |
-| 8 | 15 rows | 31 tests (16 for the rows, 15 added) | One test per fixed defect or unguarded rule, each seen failing first | `reports/fixes-phase3.md`, `reports/fixes-phase4.md`, `reports/fixes-code-review.md` |
+| 6 rule 5 | `updated_at` older than `STUCK_AFTER_SEC` | No change in processed for `STUCK_AFTER_SEC`, read from `job_history` | Lock-wait turns wrote `jobs` every ~11 s: a blocked job never showed `stuck` | `reports/fixes-regression.md` 1, `reports/07-regression-after-review.md` R-W06 |
+| 7 | One settings module | Shared, API and worker modules; each process validates only what it reads | A bad worker setting stopped the API | `reports/fixes-regression.md` 3, `reports/07-regression-after-review.md` X-03 |
+| 8 | 15 rows | 34 tests (16 for the rows, 18 added) | One test per fixed defect or unguarded rule, each seen failing first | `reports/fixes-phase3.md`, `reports/fixes-phase4.md`, `reports/fixes-code-review.md`, `reports/fixes-regression.md` |
