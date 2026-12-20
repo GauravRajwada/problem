@@ -120,3 +120,42 @@ test('a job blocked by a row lock shows stuck after STUCK_AFTER_SEC, and complet
     holder.release();
   }
 });
+
+// Guards: lock_timeout in the selection (selection.ts) and its give-away (scheduler). A FOR UPDATE taken before
+// submit blocks the selection's foreign-key KEY SHARE lock; it must not hold the only slot or use up attempts.
+test('a deal locked FOR UPDATE before submit does not hold the slot during selection', async () => {
+  const a = await createWorkspace(pool, 'select-lock-a');
+  const b = await createWorkspace(pool, 'select-lock-b');
+  const aIds = await insertDeals(pool, a, a.stages[0], 120);
+  await insertDeals(pool, b, b.stages[0], 120);
+
+  const holder: PoolClient = await pool.connect();
+  try {
+    await holder.query('BEGIN');
+    await holder.query('SELECT id FROM opportunities WHERE id = $1 FOR UPDATE', [aIds[50]]);
+
+    const subA = await api.submitJob(a.ref, { stage_id: a.stages[0] }, a.stages[2]);
+    expectStatus(subA, 202, 'submit A');
+    const jobA = await jobIdOf(pool, subA.body.reference_id);
+    await waitFor('job A claimed', async () => (claimsOf(jobA) > 0 ? true : undefined), 20000, 50, [worker]);
+
+    const subB = await api.submitJob(b.ref, { stage_id: b.stages[0] }, b.stages[2]);
+    expectStatus(subB, 202, 'submit B');
+    const doneB = await waitForJob(api, b.ref, subB.body.reference_id, 'completed while A waits', (j) => j.status === 'completed' || j.status === 'failed', 20000, [worker]);
+    assert.equal(doneB.status, 'completed');
+
+    await waitFor('job A claimed more than MAX_ATTEMPTS times', async () => (claimsOf(jobA) > MAX_ATTEMPTS + 1 ? true : undefined), 30000, 100, [worker]);
+    const waiting = await api.getJob(a.ref, subA.body.reference_id);
+    assert.equal(waiting.body.status, 'created', `job A must still wait, got ${waiting.body.status} ${waiting.body.remark ?? ''}`);
+    assert.equal(waiting.body.total_items, null, 'nothing selected while the lock is held');
+
+    await holder.query('ROLLBACK');
+    const doneA = await waitForJob(api, a.ref, subA.body.reference_id, 'completed after release', (j) => j.status === 'completed' || j.status === 'failed', 30000, [worker]);
+    assert.equal(doneA.status, 'completed', `job A must complete, got ${doneA.status} ${doneA.remark ?? ''}`);
+    const c = await assertJobConsistent(pool, jobA, assert);
+    assert.equal(c.completed, aIds.length);
+  } finally {
+    await holder.query('ROLLBACK').catch(() => undefined);
+    holder.release();
+  }
+});

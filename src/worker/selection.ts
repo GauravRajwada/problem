@@ -15,8 +15,16 @@ const FILTERS: Array<[column: string, clause: string]> = [
   ['filter_created_to', `o.created_at < $?::timestamptz + interval '1 millisecond'`],
 ];
 
-/** LLD 5.2. Does not take or release the advisory lock. On an unexpected error it rolls back and rethrows. */
-export async function runSelection(client: PoolClient, jobId: number, maxJobItems: number): Promise<SelectionResult> {
+/**
+ * LLD 5.2. Does not take or release the advisory lock. On any other error, a lock timeout included, it rolls back
+ * and rethrows.
+ */
+export async function runSelection(
+  client: PoolClient,
+  jobId: number,
+  maxJobItems: number,
+  lockTimeoutMs: number,
+): Promise<SelectionResult> {
   const { rows } = await client.query(
     `SELECT workspace_id, target_stage_id, created_at::text AS created_at,
             ${FILTERS.map(([c]) => `${c}::text AS ${c}`).join(', ')}
@@ -38,6 +46,7 @@ export async function runSelection(client: PoolClient, jobId: number, maxJobItem
 
   await client.query('BEGIN');
   try {
+    await client.query(`SELECT set_config('lock_timeout', $1, true)`, [`${lockTimeoutMs}ms`]);
     try {
       const started = await updateJob(client, jobId, `status = 'in_progress'`, [], `AND status = 'created'`);
       if (started === null) throw new Error(`job ${jobId} is not created`);

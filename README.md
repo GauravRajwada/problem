@@ -230,7 +230,7 @@ Environment variables. Compose passes the ones marked "compose" from your shell,
 | `WORKER_SLOTS` | 4 | worker | Jobs one worker process runs at once, ≥ 1 (compose) |
 | `BULK_ROWS_PER_SEC` | 2000 | worker | Token bucket rate per job; 0 = off. `BATCH_SIZE / BULK_ROWS_PER_SEC` must be under 60 s, the worker session's `idle_session_timeout`, or the worker exits at start (compose) |
 | `POLL_INTERVAL_MS` | 5000 | worker | Poll for jobs besides `LISTEN`, ≥ 1 (compose) |
-| `LOCK_TIMEOUT_MS` | 2000 | worker | `lock_timeout` inside a batch (compose) |
+| `LOCK_TIMEOUT_MS` | 2000 | worker | `lock_timeout` inside a batch and the selection (compose) |
 | `LOCK_RETRY_DELAY_MS` | 200 | worker | Wait before retrying a batch after a lock timeout or deadlock; after 5 in a row the slot gives the job up until the next claim (compose) |
 | `MAX_JOB_ITEMS` | 50000 | worker | More matches → job fails `too_many_matches`, ≥ 1 (compose) |
 | `MAX_ATTEMPTS` | 5 | worker | Claims in a row with no committed progress before `attempts_exceeded`, ≥ 1 (compose) |

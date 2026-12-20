@@ -171,7 +171,18 @@ export class WorkerService implements OnApplicationBootstrap, BeforeApplicationS
 
     if (job.status === 'created') {
       const started = Date.now();
-      const result = await runSelection(client, id, config.maxJobItems);
+      let result;
+      try {
+        result = await runSelection(client, id, config.maxJobItems, config.lockTimeoutMs);
+      } catch (err) {
+        if (!isLockConflict(err)) throw err;
+        // Same as a batch's lock wait: nothing was selected; give the slot away without using up an attempt.
+        turn.error = err as Error;
+        await this.giveAway(client, id, 'created');
+        log('selection', { slot, job_id: id, result: 'lock_wait', code: (err as DatabaseError).code, ms: Date.now() - started });
+        await unlock();
+        return 'ran';
+      }
       const total = await client.query<{ total_items: number | null }>('SELECT total_items FROM jobs WHERE id = $1', [id]);
       log('selection', { slot, job_id: id, result, total_items: total.rows[0]?.total_items, ms: Date.now() - started });
       if (result !== 'selected') {
@@ -225,11 +236,22 @@ export class WorkerService implements OnApplicationBootstrap, BeforeApplicationS
     // Clean end of a turn: slice used up, shutdown after the current batch, or too many lock conflicts in a row.
     // Waiting on a lock is not a crash: that turn takes back its own claim instead of clearing earlier ones.
     const lockWait = lockConflicts >= LOCK_CONFLICTS_PER_TURN;
-    await client.query('BEGIN');
-    await updateJob(client, job.id, lockWait ? 'attempts = GREATEST(attempts - 1, 0)' : 'attempts = 0', [], `AND status = 'in_progress'`);
-    await client.query('COMMIT');
+    if (lockWait) {
+      await this.giveAway(client, job.id, 'in_progress');
+    } else {
+      await client.query('BEGIN');
+      await updateJob(client, job.id, 'attempts = 0', [], `AND status = 'in_progress'`);
+      await client.query('COMMIT');
+    }
     log('slice_end', {
       slot, job_id: job.id, batches, completed, skipped, ms: Date.now() - started, stopping: this.stopping, lock_wait: lockWait,
     });
+  }
+
+  /** Ends a turn spent waiting on a row lock: takes back this turn's claim instead of clearing earlier ones. */
+  private async giveAway(client: PoolClient, id: number, status: 'created' | 'in_progress'): Promise<void> {
+    await client.query('BEGIN');
+    await updateJob(client, id, 'attempts = GREATEST(attempts - 1, 0)', [status], 'AND status = $2');
+    await client.query('COMMIT');
   }
 }

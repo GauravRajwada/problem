@@ -34,7 +34,7 @@ async function submitAndSelect(ws: Workspace, from: number, target: number): Pro
   const id = await jobIdOf(pool, sub.body.reference_id);
   const client = await pool.connect();
   try {
-    assert.equal(await runSelection(client, id, 50000), 'selected');
+    assert.equal(await runSelection(client, id, 50000, 2000), 'selected');
   } finally {
     client.release();
   }
