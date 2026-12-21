@@ -1,6 +1,6 @@
 # Benchmarks
 
-Every number here comes from `reports/05-performance-final.md` (the final round) unless another report is named. Tables give **median (min–max)** over the runs. Raw JSON for each run was written to `scripts/bench/results/final/`, which is git-ignored, so it is not in the repository.
+Every number here comes from the final measurement round unless another round is named. Tables give **median (min–max)** over the runs. Raw JSON for each run was written to `scripts/bench/results/final/`, which is git-ignored, so it is not in the repository.
 
 ## Summary
 
@@ -28,7 +28,7 @@ Reading it: at the default pace the job is bound by pacing, not by the database.
 | Docker | Docker Desktop, server 29.10.2, Compose v5.8.1. VM: 11 CPUs, 7.75 GiB, kernel 7.0.14-linuxkit. No CPU or memory limits on containers |
 | Database | PostgreSQL 16.16 (`postgres:16-alpine`), default settings: `shared_buffers` 128 MB, `work_mem` 4 MB, `max_connections` 100, `fsync` on, `synchronous_commit` on |
 | Bench-only Postgres flags | `pg_stat_statements`, `track_io_timing`, `log_lock_waits`, `deadlock_timeout=200ms`, Postgres published on `127.0.0.1:55499` (`scripts/bench/docker-compose.bench.yml`). No product setting changed |
-| App | One API process, one worker process (Node 24, image `bulk-stage-move:local` built with `--no-cache` from commit `77ac116`). Code is the same at the current HEAD: only reports were added since |
+| App | One API process, one worker process (Node 24, image `bulk-stage-move:local` built with `--no-cache` from commit `77ac116`). Later commits added code-review and regression fixes. A single re-run on the final code (`f55ab36`) gave 23.02 s paced, 2.29 s unpaced and 14.94 s kill-to-complete, within about 1–3 % of these results |
 | App settings | `BATCH_SIZE=500 SLICE_BATCHES=20 WORKER_SLOTS=4 BULK_ROWS_PER_SEC=2000 (or 0) MAX_JOB_ITEMS=50000 MAX_ATTEMPTS=5 API_POOL_SIZE=20 LOCK_TIMEOUT_MS=2000` (compose defaults) |
 | Load generator | Node v24.16.0 on the host, sharing the same 11 cores |
 | Date | 2026-12-20, 22:42–23:13 IST. Host CPU 83.5–88.3 % idle before each scenario group |
@@ -137,7 +137,7 @@ Commit timeline around the kill (run 1, `job_history`): last batch before the ki
 
 ## Progression across rounds
 
-R1 = round 1 (`c7dddf3`, `reports/03-performance-1.md`), R2 = round 2 (`3358638`, `reports/04-performance-2.md`), final = `77ac116`. Same hardware, harness, filter and settings in all three. R1 and R2 had 2 runs per case (shown as run 1 / run 2). "Like-for-like" = same scenario, generator and offered load.
+R1 = round 1 (`c7dddf3`), R2 = round 2 (`3358638`), final = `77ac116`. Same hardware, harness, filter and settings in all three. R1 and R2 had 2 runs per case (shown as run 1 / run 2). "Like-for-like" = same scenario, generator and offered load.
 
 | Metric | R1 | R2 | Final | Like-for-like |
 |---|---|---|---|---|
@@ -159,8 +159,8 @@ R1 = round 1 (`c7dddf3`, `reports/03-performance-1.md`), R2 = round 2 (`3358638`
 
 What changed between rounds:
 
-- R1 → R2 (`reports/fixes-perf-1.md`): the batch's item update no longer becomes a nested loop after an earlier job (round 1 measured 2.66–2.81 s per batch under load, with manual moves stalled up to 2.5 s); migration `002_speed_indexes.sql` added 4 indexes (stage list, pending items, item list, health history); the item list pages before it joins names.
-- R2 → final (`reports/fixes-perf-2.md`): the item update's cost no longer depends on `job_items` statistics (2.30–2.36 ms whether stats are fresh, stale or missing). Paced results, kill-and-resume and interactive latencies stayed within noise of R2. The lower final open-loop p99 (5.6 vs 8.9–9.0 ms) is not explained by that change, so I count it as session-to-session noise, not an improvement.
+- R1 → R2: the batch's item update no longer becomes a nested loop after an earlier job (round 1 measured 2.66–2.81 s per batch under load, with manual moves stalled up to 2.5 s); migration `002_speed_indexes.sql` added 4 indexes (stage list, pending items, item list, health history); the item list pages before it joins names.
+- R2 → final: the item update's cost no longer depends on `job_items` statistics (2.30–2.36 ms whether stats are fresh, stale or missing). Paced results, kill-and-resume and interactive latencies stayed within noise of R2. The lower final open-loop p99 (5.6 vs 8.9–9.0 ms) is not explained by that change, so I count it as session-to-session noise, not an improvement.
 
 ## How to reproduce
 
@@ -193,15 +193,15 @@ node scripts/bench/run.mjs kill --at 0.6 --down-ms 5000 # C, with the SQL proof
 
 Run `fresh` before each scenario, as `run-all.sh` does: `bulk` and `kill` expect the filter's deals still in their stage.
 
-The final round used `run-all.sh` with its loop counts raised from 2 to 3 (the exact driver is in `reports/05-performance-final.md` section 2). Its median-and-range tables came from a small script that is not in the repository; every value can be checked in the raw JSON fields (`server.*`, `load.byEndpoint.*`, `kill.*`, `proof.*`).
+The final round used `run-all.sh` with its loop counts raised from 2 to 3. Its median-and-range tables came from a small script that is not in the repository; every value can be checked in the raw JSON fields (`server.*`, `load.byEndpoint.*`, `kill.*`, `proof.*`).
 
 ## Caveats
 
 - **One laptop, one Docker VM.** The API, worker, Postgres and the load generator share 11 cores of an M3 Pro through Docker Desktop. Nothing here predicts server numbers. It shows relative behaviour: job against no job, this workspace against the other.
-- **About 46,000, not 50,000.** The filter matches 45,385–46,383 deals per seed. Rates are per row, so 50,000 at 2,000 rows/s would take about 25 s plus selection (extrapolated, not measured). Independent QA runs closer to 50,000 agree (`reports/06-final-accuracy.md`): 49,950 deals in 25.02 s (1,996 items/s), and a kill at 30,500 of 49,803 that completed about 10.1 s after restart, with every check passing. A job of exactly 50,000 completed correctly in `reports/02-accuracy.md` (R2-B5); it was not timed.
+- **About 46,000, not 50,000.** The filter matches 45,385–46,383 deals per seed. Rates are per row, so 50,000 at 2,000 rows/s would take about 25 s plus selection (extrapolated, not measured). Independent QA runs closer to 50,000 agree: 49,950 deals in 25.02 s (1,996 items/s), and a kill at 30,500 of 49,803 that completed about 10.1 s after restart, with every check passing. A job of exactly 50,000 completed correctly in QA; it was not timed.
 - **Host noise is visible.** Closed-loop unpaced run 2 was about 2× worse on every metric for about 5 s; the 1-minute load average was 6.77 about a minute later, against 2.0–2.3 at other checks. The host had about 7 GB in memory compression throughout. Every run is reported, none dropped.
 - **3 runs is few.** Medians and ranges, no confidence intervals. The unpaced "during" windows are about 3 s (about 5,000 requests per workspace), so their p99 rests on about 50 samples.
 - **The closed loop measures the API process, not the job.** At about 2,000 req/s per workspace, the single Node.js API process is the limit (about 106 % of one core in round 2's CPU diagnostic, quoted, not re-run). The fixed-rate runs are the cleaner measure of job interference.
 - **Open-loop baselines include generator start-up**, visible in the baseline max (74–182 ms) and one baseline p99 (25.8 ms). Not trimmed.
-- **EXPLAIN coverage is partial.** `run.mjs explain` still tests round 1's item-update shapes. The current item update is measured by pg_stat_statements in real runs, and its plans by `scripts/bench/explain-fixes-2.mjs` (run in `reports/fixes-perf-2.md`, not in the final round).
+- **EXPLAIN coverage is partial.** `run.mjs explain` still tests round 1's item-update shapes. The current item update is measured by pg_stat_statements in real runs, and its plans by `scripts/bench/explain-fixes-2.mjs` (run during the round 2 fixes, not in the final round).
 - **CPU per container** comes from `docker stats --no-stream`, about 12 samples per window. Coarse.

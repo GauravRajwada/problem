@@ -187,7 +187,7 @@ No speed indexes yet. They are decided after every query is written and measured
 
 The three `CREATE UNIQUE INDEX` lines in the schema stay. They are correctness rules (one in-progress job per workspace, one active job per filter, one history row per deal per job), not speed indexes.
 
-**As built:** after measurement, `migrations/002_speed_indexes.sql` adds four speed indexes (`reports/fixes-perf-1.md`):
+**As built:** after measurement, `migrations/002_speed_indexes.sql` adds four speed indexes:
 
 | Index | Serves | Measured reason |
 |---|---|---|
@@ -198,7 +198,7 @@ The three `CREATE UNIQUE INDEX` lines in the schema stay. They are correctness r
 
 They are plain `CREATE INDEX`, because the migrator runs each file in a transaction. On a live database, build them by hand with `CREATE INDEX CONCURRENTLY` first.
 
-**As built:** `migrations/003_jobs_list_index.sql` adds `jobs_workspace_id_id ON jobs (workspace_id, id)` for `GET /jobs` (4.8). With 300,000 jobs in 200 workspaces, an empty workspace's list walked `jobs_pkey` backwards over every job: 16.25 → 0.06 ms (`reports/fixes-code-review.md` 11).
+**As built:** `migrations/003_jobs_list_index.sql` adds `jobs_workspace_id_id ON jobs (workspace_id, id)` for `GET /jobs` (4.8). With 300,000 jobs in 200 workspaces, an empty workspace's list walked `jobs_pkey` backwards over every job: 16.25 → 0.06 ms.
 
 ## 4. API contract
 
@@ -452,7 +452,7 @@ Response `200` (the job shape):
 
 `status` is optional: `pending`, `completed`, `skipped`.
 
-**As built:** the page of `job_items` is taken first in a subquery (`WHERE job_id AND status ORDER BY id LIMIT OFFSET`), then joined to `opportunities` and `stages` for the names. Same rows and order; page 200 no longer joins 10,000 rows to return 50 (`reports/fixes-perf-1.md` section 5).
+**As built:** the page of `job_items` is taken first in a subquery (`WHERE job_id AND status ORDER BY id LIMIT OFFSET`), then joined to `opportunities` and `stages` for the names. Same rows and order; page 200 no longer joins 10,000 rows to return 50.
 
 Response `200`:
 
@@ -534,7 +534,7 @@ Response `200`:
 4. 0 rows: set `completed`, `total_items = 0`, `attempts = 0`, insert history, commit, unlock.
 5. Otherwise: set `total_items = <inserted rows>`, insert `job_history`, commit. Continue to batches with the same lock.
 
-**As built:** the transaction starts with `set_config('lock_timeout', $LOCK_TIMEOUT_MS, true)`, as the batch does. Step 2's foreign-key check takes `KEY SHARE` on each matching deal, so a `FOR UPDATE` (or `FOR KEY SHARE` writer) held outside the worker blocked the selection, and the slot, for as long as it was held (`reports/07-regression-after-review.md` X-01). Now a lock timeout or deadlock rolls back (nothing selected, the job stays `created`), and the turn ends like a batch's lock wait (5.4): `attempts = attempts - 1` (not below 0), unlock, destroy the connection, claim again. The job is retried on later turns and other workspaces keep running (`test/lock-wait.test.ts`, "does not hold the slot during selection"). The app's own manual move uses `FOR NO KEY UPDATE` and does not block the selection.
+**As built:** the transaction starts with `set_config('lock_timeout', $LOCK_TIMEOUT_MS, true)`, as the batch does. Step 2's foreign-key check takes `KEY SHARE` on each matching deal, so a `FOR UPDATE` (or `FOR KEY SHARE` writer) held outside the worker blocked the selection, and the slot, for as long as it was held. Now a lock timeout or deadlock rolls back (nothing selected, the job stays `created`), and the turn ends like a batch's lock wait (5.4): `attempts = attempts - 1` (not below 0), unlock, destroy the connection, claim again. The job is retried on later turns and other workspaces keep running (`test/lock-wait.test.ts`, "does not hold the slot during selection"). The app's own manual move uses `FOR NO KEY UPDATE` and does not block the selection.
 
 ### 5.3 Batch (job is `in_progress`), one transaction
 
@@ -581,7 +581,7 @@ Response `200`:
    - One table, no join. The `unnest` join became a nested loop after any earlier job (stale statistics estimate 1 pending row): about 3 s per batch while holding 500 deal locks.
    - `NOT IN (…)` instead of `= 'pending'`: the planner cannot then match the partial index `job_items_pending`, which it otherwise walked end to end under stale statistics (a 76 ms scan on the first batch of a 465,330-item job, against 0.28 ms now).
    - `enable_seqscan` off for this one statement: with no statistics (a new database) the planner took `job_items` for tiny and scanned it all. Off for the whole batch was tried and slowed the deal update, because its foreign-key check plan is cached per connection under the setting in force at first use. The setting is transaction-local, so a failing statement cannot leave it off.
-   - Result: 2.30–2.36 ms per 500 items with fresh, stale or missing statistics (`reports/05-performance-final.md`). If a fourth item status is ever added, this guard must change with it.
+   - Result: 2.30–2.36 ms per 500 items with fresh, stale or missing statistics. If a fourth item status is ever added, this guard must change with it.
 
 7. Add the counts from the `RETURNING` rows (never from the planned list) to the `jobs` counters; set `updated_by = NULL`, `updated_at`; insert `job_history`. Commit. Counters therefore cannot pass `total_items`.
 8. No pending items: set `completed`, `attempts = 0`, insert `job_history`, commit, unlock.
@@ -626,11 +626,11 @@ The rules are checked in this order. The first match wins, so every job gets exa
 | 6 | `slow` | `in_progress`, lock held, recent rate below `SLOW_BELOW_ROWS_PER_SEC` |
 | 7 | `progressing` | everything else that is `in_progress` |
 
-**As built, rule 5** (`reports/fixes-regression.md`): "`updated_at` older than" is "no committed progress for longer than `STUCK_AFTER_SEC`", read from `job_history`, not from `jobs.updated_at`. Progress = processed (`total_items_completed + total_items_skipped`) changed. The time of the last progress is the `created_at` of the first `in_progress` row after the newest row whose processed differs from the job's current value; with no such row (no batch has committed), it is the selection row. Claims, lock-wait give-aways and `attempts` resets keep processed, so they do not reset it. Before, each lock-wait turn (5.4) wrote `jobs` about every 11 s, and a job blocked by an outside row lock stayed `slow` forever (`reports/07-regression-after-review.md` R-W06). One query on `job_history_job_id_id (job_id, id)`: a backward scan to the newest differing row, then a forward scan from it bounded by row comparisons `(job_id, id) > ($1, <id>)` and `<= ($1, max)`, so it starts and stops inside the job (0.1 ms, 5–7 buffers on a job with 20,003 rows; with a plain `job_id = $1 AND id > <id>` the planner took the primary key and filtered 29,603 rows). Test: `test/lock-wait.test.ts` ("shows stuck after STUCK_AFTER_SEC").
+**As built, rule 5**: "`updated_at` older than" is "no committed progress for longer than `STUCK_AFTER_SEC`", read from `job_history`, not from `jobs.updated_at`. Progress = processed (`total_items_completed + total_items_skipped`) changed. The time of the last progress is the `created_at` of the first `in_progress` row after the newest row whose processed differs from the job's current value; with no such row (no batch has committed), it is the selection row. Claims, lock-wait give-aways and `attempts` resets keep processed, so they do not reset it. Before, each lock-wait turn (5.4) wrote `jobs` about every 11 s, and a job blocked by an outside row lock stayed `slow` forever. One query on `job_history_job_id_id (job_id, id)`: a backward scan to the newest differing row, then a forward scan from it bounded by row comparisons `(job_id, id) > ($1, <id>)` and `<= ($1, max)`, so it starts and stops inside the job (0.1 ms, 5–7 buffers on a job with 20,003 rows; with a plain `job_id = $1 AND id > <id>` the planner took the primary key and filtered 29,603 rows). Test: `test/lock-wait.test.ts` ("shows stuck after STUCK_AFTER_SEC").
 
 Recent rate = processed items now minus processed items in the newest `job_history` row that is at least `RATE_WINDOW_SEC` old, divided by the seconds between the two. Processed = `total_items_completed + total_items_skipped`. If no row is that old yet, the `in_progress` row is used. A lifetime average would hide a job that has stopped moving.
 
-**As built** (`src/jobs/job-health.ts`, `reports/fixes-phase3.md`). Only `in_progress` rows of `job_history` are used. The base row is the first match of:
+**As built** (`src/jobs/job-health.ts`). Only `in_progress` rows of `job_history` are used. The base row is the first match of:
 
 1. the newest row with processed > 0 that is at least `RATE_WINDOW_SEC` old;
 2. else the first row with processed > 0 (the first batch commit);
@@ -662,7 +662,7 @@ Trade-offs: a job blocked from its first batch shows `progressing` for up to 10 
 
 Defaults are starting points; the benchmark sets the final values.
 
-**As built:** the benchmark kept every default (`BENCHMARKS.md`). Also read: `DATABASE_URL`, `PORT` (3000), and `TEST_DATABASE_URL` (tests). The 10 s minimum span for the health rate (section 6) is a constant, not a setting. Every setting must be an integer ≥ 0, and `BATCH_SIZE`, `POLL_INTERVAL_MS`, `WORKER_SLOTS`, `MAX_ATTEMPTS` and `MAX_JOB_ITEMS` ≥ 1; otherwise the process that reads it exits at start with a message naming the setting (`BATCH_SIZE=0` completed a job without moving anything). Settings are split by reader: `src/config/config.ts` (`DATABASE_URL`, all processes), `api-config.ts` (API) and `worker-config.ts` (worker, including the 60 s pacing check), so the API never parses a worker setting and the reverse (`reports/07-regression-after-review.md` X-03). With pacing on, `BATCH_SIZE / BULK_ROWS_PER_SEC` must be under 60 s: the pause before a batch is idle time, and the worker session's `idle_session_timeout` (60 s) would end the session and its job lock mid-turn.
+**As built:** the benchmark kept every default (`BENCHMARKS.md`). Also read: `DATABASE_URL`, `PORT` (3000), and `TEST_DATABASE_URL` (tests). The 10 s minimum span for the health rate (section 6) is a constant, not a setting. Every setting must be an integer ≥ 0, and `BATCH_SIZE`, `POLL_INTERVAL_MS`, `WORKER_SLOTS`, `MAX_ATTEMPTS` and `MAX_JOB_ITEMS` ≥ 1; otherwise the process that reads it exits at start with a message naming the setting (`BATCH_SIZE=0` completed a job without moving anything). Settings are split by reader: `src/config/config.ts` (`DATABASE_URL`, all processes), `api-config.ts` (API) and `worker-config.ts` (worker, including the 60 s pacing check), so the API never parses a worker setting and the reverse. With pacing on, `BATCH_SIZE / BULK_ROWS_PER_SEC` must be under 60 s: the pause before a batch is idle time, and the worker session's `idle_session_timeout` (60 s) would end the session and its job lock mid-turn.
 
 ## 8. Tests (end-to-end, real PostgreSQL)
 
@@ -684,7 +684,7 @@ Defaults are starting points; the benchmark sets the final values.
 | Deal created after submit | Not moved | `created_at <= job.created_at` |
 | Job in workspace A, API calls in workspace B | B's requests succeed during A's job | Worker slots, separate pools |
 
-**As built:** 34 tests in 10 files (`test/`): 16 tests for the 15 rows above, plus 18 added with the fixes, the code review and the regression fixes (`reports/fixes-code-review.md`, `reports/fixes-regression.md`), each seen failing without its fix or guard:
+**As built:** 34 tests in 10 files (`test/`): 16 tests for the 15 rows above, plus 18 added with the fixes, the code review and the regression fixes, each seen failing without its fix or guard:
 
 | Test | Proves |
 |---|---|
@@ -710,7 +710,7 @@ The SIGKILL resume test also checks `waiting_for_worker` while the worker is dow
 
 ## 9. Folder layout
 
-The repository root is the `high/` folder. `problem.pdf` stays out of git. **As built:** see `README.md` "Repository layout"; in addition `migrations/` holds `001_init.sql`, `002_speed_indexes.sql` and `003_jobs_list_index.sql`, `src/worker/` also has `job-write.ts`, `listener.ts` and `log.ts`, `test/` has 10 files and `helpers/`, and `reports/` holds the build, QA and performance reports.
+The repository root is the `high/` folder. `problem.pdf` stays out of git, in the git-ignored `archive/` folder. **As built:** see `README.md` "Repository layout"; in addition `migrations/` holds `001_init.sql`, `002_speed_indexes.sql` and `003_jobs_list_index.sql`, `src/worker/` also has `job-write.ts`, `listener.ts` and `log.ts`, `test/` has 10 files and `helpers/`.
 
 ```text
 high/
@@ -734,22 +734,22 @@ high/
 
 None changes a table, a column, a path, a header, a response shape or an error code.
 
-| Section | Original | As built | Reason | Evidence |
-|---|---|---|---|---|
-| 3.5 | No speed indexes | Four indexes in migration 002, one in 003 | Each measured: stage list, pending read, item list, health base, job list | `reports/fixes-perf-1.md`, `reports/fixes-code-review.md` |
-| 4.2 | `GET /health` → `200` | No headers; `503` when the database is down | It is the compose health check | `reports/build-api.md` 20 |
-| 4.5 | `WHERE … ORDER BY id LIMIT OFFSET` | Stage row `LEFT JOIN LATERAL` the page | Another workspace's stage returned `200 []`; contract says `404` | `reports/fixes-phase3.md` C13 |
-| 4.7 | Idempotency steps first | Stage checks (422) before step 1 | Build choice: validate before any write. Side effect stated in 4.7 | `reports/build-api.md` 14 |
-| 4.10 | Join, then page | Page `job_items`, then join names | Page 200 joined 10,000 rows to return 50 | `reports/fixes-perf-1.md` 5 |
-| 5.1 step 1 | `LISTEN` connection | Reconnects with backoff, wakes slots | A database restart must not stop wake-ups | `reports/build-worker.md`, `reports/fixes-phase4.md` 1 |
-| 5.1 step 6, 5.4 | `attempts = 0` only at a clean turn end | Also on every committed batch and selection | A progressing job was failed after 5 crashes | `reports/fixes-phase4.md` 2, `reports/02-accuracy.md` F-02c |
-| 5.1 step 7 | Destroy errored connections | Plus error listeners on every pool and client; `restart: unless-stopped` | `docker compose restart db` crashed api and worker | `reports/fixes-phase4.md` 1, `reports/02-accuracy.md` F-06 |
-| 5.2 | `created_at <= $to` | `created_at < $to + interval '1 millisecond'` | µs storage vs ms API: the shown time did not match itself | `reports/fixes-phase4.md` 3, `reports/02-accuracy.md` G2-07 |
-| 5.3 step 6 | `UPDATE … FROM unnest(…) … status = 'pending'` | Single-table update by id, `status NOT IN ('completed','skipped')`, `enable_seqscan` off for that statement | Plan depended on `job_items` statistics: about 3 s per batch after an earlier job; a 76 ms scan per early batch at 465,330 items | `reports/fixes-perf-1.md` 2, `reports/fixes-perf-2.md` 3 |
-| 5.4 | Lock-timeout retry on the same connection | Retried on the same connection, destroyed at turn end; slot waits for a wake-up after other errors | Strict reading of 5.1 step 7; no hot retry loop | `reports/build-worker.md` 5, 7 |
-| 5.4 | Token bucket | Capacity `max(BULK_ROWS_PER_SEC, BATCH_SIZE)` | A batch larger than the rate must still fit | `reports/build-worker.md` 8 |
-| 5.2 | No `lock_timeout` in the selection | `LOCK_TIMEOUT_MS`; a lock conflict rolls back and gives the turn away like a batch's lock wait | An outside `FOR UPDATE` taken before submit held the slot while held | `reports/fixes-regression.md` 2, `reports/07-regression-after-review.md` X-01 |
-| 6 | Base row = newest row ≥ window old, else the `in_progress` row | Ignore processed = 0 rows once a batch committed; base on the first batch commit; judge only after `min(10 s, RATE_WINDOW_SEC)` | A healthy new job showed `slow` for its first seconds | `reports/fixes-phase3.md`, `reports/01-functional-test.md` L1y |
-| 6 rule 5 | `updated_at` older than `STUCK_AFTER_SEC` | No change in processed for `STUCK_AFTER_SEC`, read from `job_history` | Lock-wait turns wrote `jobs` every ~11 s: a blocked job never showed `stuck` | `reports/fixes-regression.md` 1, `reports/07-regression-after-review.md` R-W06 |
-| 7 | One settings module | Shared, API and worker modules; each process validates only what it reads | A bad worker setting stopped the API | `reports/fixes-regression.md` 3, `reports/07-regression-after-review.md` X-03 |
-| 8 | 15 rows | 34 tests (16 for the rows, 18 added) | One test per fixed defect or unguarded rule, each seen failing first | `reports/fixes-phase3.md`, `reports/fixes-phase4.md`, `reports/fixes-code-review.md`, `reports/fixes-regression.md` |
+| Section | Original | As built | Reason |
+|---|---|---|---|
+| 3.5 | No speed indexes | Four indexes in migration 002, one in 003 | Each measured: stage list, pending read, item list, health base, job list |
+| 4.2 | `GET /health` → `200` | No headers; `503` when the database is down | It is the compose health check |
+| 4.5 | `WHERE … ORDER BY id LIMIT OFFSET` | Stage row `LEFT JOIN LATERAL` the page | Another workspace's stage returned `200 []`; contract says `404` |
+| 4.7 | Idempotency steps first | Stage checks (422) before step 1 | Build choice: validate before any write. Side effect stated in 4.7 |
+| 4.10 | Join, then page | Page `job_items`, then join names | Page 200 joined 10,000 rows to return 50 |
+| 5.1 step 1 | `LISTEN` connection | Reconnects with backoff, wakes slots | A database restart must not stop wake-ups |
+| 5.1 step 6, 5.4 | `attempts = 0` only at a clean turn end | Also on every committed batch and selection | A progressing job was failed after 5 crashes |
+| 5.1 step 7 | Destroy errored connections | Plus error listeners on every pool and client; `restart: unless-stopped` | `docker compose restart db` crashed api and worker |
+| 5.2 | `created_at <= $to` | `created_at < $to + interval '1 millisecond'` | µs storage vs ms API: the shown time did not match itself |
+| 5.3 step 6 | `UPDATE … FROM unnest(…) … status = 'pending'` | Single-table update by id, `status NOT IN ('completed','skipped')`, `enable_seqscan` off for that statement | Plan depended on `job_items` statistics: about 3 s per batch after an earlier job; a 76 ms scan per early batch at 465,330 items |
+| 5.4 | Lock-timeout retry on the same connection | Retried on the same connection, destroyed at turn end; slot waits for a wake-up after other errors | Strict reading of 5.1 step 7; no hot retry loop |
+| 5.4 | Token bucket | Capacity `max(BULK_ROWS_PER_SEC, BATCH_SIZE)` | A batch larger than the rate must still fit |
+| 5.2 | No `lock_timeout` in the selection | `LOCK_TIMEOUT_MS`; a lock conflict rolls back and gives the turn away like a batch's lock wait | An outside `FOR UPDATE` taken before submit held the slot while held |
+| 6 | Base row = newest row ≥ window old, else the `in_progress` row | Ignore processed = 0 rows once a batch committed; base on the first batch commit; judge only after `min(10 s, RATE_WINDOW_SEC)` | A healthy new job showed `slow` for its first seconds |
+| 6 rule 5 | `updated_at` older than `STUCK_AFTER_SEC` | No change in processed for `STUCK_AFTER_SEC`, read from `job_history` | Lock-wait turns wrote `jobs` every ~11 s: a blocked job never showed `stuck` |
+| 7 | One settings module | Shared, API and worker modules; each process validates only what it reads | A bad worker setting stopped the API |
+| 8 | 15 rows | 34 tests (16 for the rows, 18 added) | One test per fixed defect or unguarded rule, each seen failing first |

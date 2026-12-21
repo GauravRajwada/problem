@@ -8,7 +8,6 @@ A small CRM backend whose main feature is moving many deals ("opportunities") to
 | `DESIGN.md` | Why it works this way: chunking, idempotency, concurrency, isolation, scale limits |
 | `BENCHMARKS.md` | Measured numbers, hardware and method |
 | `LLD.md` | Tables, API contract, worker steps, tests. The engineering hand-off, with "As built" notes |
-| `reports/` | Build, QA and performance reports (index at the end) |
 
 ## Architecture
 
@@ -80,7 +79,7 @@ Stop and delete everything: `docker compose down -v`.
 
 - Every workspace has the same 12 stages (New Lead … On Hold), uneven weights (22 % in New Lead, 2 % in Verbal Commit), `created_at` spread over 548 days (about 18 months), 50 owners, values 500–500,000.
 - A workspace whose name already exists is skipped. So `--size large` on a small-seeded database adds only `Large workspace`; Main stays.
-- The 500,000 deals take about 8–9 s on the hardware in `BENCHMARKS.md` (8,014–9,008 ms in `reports/01-functional-test.md` and `reports/06-final-accuracy.md`; 8,665 ms in my last check). It prints all workspace ids at the end.
+- The 500,000 deals take about 8–9 s on the hardware in `BENCHMARKS.md` (8,014–9,008 ms across measured runs). It prints all workspace ids at the end.
 - The seed is random (no fixed seed), so exact per-stage counts differ between runs.
 
 ## Tests
@@ -114,8 +113,6 @@ What the tests cover (34 tests, 10 files in `test/`):
 | Ordering | A second job in a workspace waits until the first finishes; a deal created after submit is not moved |
 | Isolation | Workspace B's calls succeed during workspace A's job; another workspace's stage in the deal list → 404; a filter without `stage_id` selects only the job's workspace |
 | Other | Health: a new job is not `slow`, a stopped job is `slow` then `stuck`; `created_to` covers its whole millisecond; a date past year 9999 in UTC → 400; NUL byte in a name → 400; a job lock on id 727274 does not block migrate; a deal locked outside the worker does not hold the slot, in a batch or in the selection, and a job it blocks shows `stuck` after `STUCK_AFTER_SEC` (`lock-wait`) |
-
-`reports/build-tests.md` lists which guards were proved by removing them (mutation) and which were not.
 
 ## API
 
@@ -260,7 +257,7 @@ Full reasoning in `DESIGN.md`.
 
 ## Performance
 
-From `BENCHMARKS.md` (final round, `reports/05-performance-final.md`). Apple M3 Pro, 11 cores, 18 GiB; Docker Desktop VM 11 CPUs / 7.75 GiB; PostgreSQL 16.16 with default settings. Median (min–max) of 3 runs. About 46,000 deals per job, not 50,000.
+From `BENCHMARKS.md` (final round). Apple M3 Pro, 11 cores, 18 GiB; Docker Desktop VM 11 CPUs / 7.75 GiB; PostgreSQL 16.16 with default settings. Median (min–max) of 3 runs. About 46,000 deals per job, not 50,000.
 
 | Measure | Result |
 |---|---|
@@ -318,32 +315,32 @@ Single scenarios and method: `BENCHMARKS.md` "How to reproduce".
 
 ## Known limitations
 
-From the QA and performance reports. None breaks the job's correctness; every QA invariant sweep was clean (`reports/06-final-accuracy.md`).
+None breaks the job's correctness; every QA invariant sweep was clean.
 
-| Limitation | Effect | Source |
-|---|---|---|
-| Database down → data endpoints return `500 INTERNAL_ERROR` | `503` would say "retry". `/health` returns 503, but with code `INTERNAL_ERROR`. Calls recover by themselves when the database is back | 02 round 2 B, 06 |
-| No API connect or statement timeout | While the database is paused (not down), API calls wait as long as it hangs: 10.17 s in a 10 s pause | 02 round 2 B, 06 |
-| Token bucket in worker memory | After a restart or a turn on another process, the bucket starts full: 4 batches in 55 ms, then back on pace | 05 C, DESIGN 5 |
-| No global cap | Up to `WORKER_SLOTS × BULK_ROWS_PER_SEC` total bulk load per worker process | DESIGN 5 |
-| One API process | It is the throughput ceiling: about 106 % of one core at about 3,900 req/s in a closed loop. A noisy tenant can fill it | 04 section 5 |
-| `OFFSET` paging | Deep pages cost more (about 2 ms at page 200 of a large stage). While a job runs, a stage's pages can skip or repeat a deal | 04 section 5, DESIGN 8 |
-| A → B → A gap | A deal a person moved away and back before its batch is moved by the job | DESIGN 3 |
-| Plain `CREATE INDEX` in migrations 002 and 003 | Fine for a new database. On a live one it blocks writes during the build; use `CREATE INDEX CONCURRENTLY` by hand first | fixes-perf-1 section 9 |
-| Selection foreign-key checks | About 590–620 ms of the 0.76 s selection is two FK checks per inserted item. Accepted at 50,000; first to grow at 10× | fixes-perf-1 section 6, fixes-perf-2 section 4 |
-| Health refinements | A job blocked from its first batch shows `progressing` for up to 10 s. A job resumed after a long pause can show `slow` for up to about 30 s | fixes-phase3 |
-| Second worker container | With jobs ≤ the first container's slots, a second container may claim nothing (correct, no load spreading) | 02 round 2 D |
-| Item list with a `status` filter | Reads all of the job's items (about 3 ms for 50,001) | fixes-perf-1 section 5 |
-| Benchmark generator | Open-loop baselines include generator start-up (max 74–182 ms). The closed loop measures the API process, not the job | 05 section 5 |
-| Batch atomicity tested only through SIGKILL timing | A kill almost always lands between batch transactions, so a change that split a batch into two commits would likely still pass | code-review 10 |
-| No connect timeout or keepalive on the pools (worker too) | During a network partition a query or `connect()` waits for the OS TCP timeout; the slot is stuck that long. The server's idle timeouts free the job lock | code-review 12 |
-| Two submit conflicts in a row | If the matching active job finishes and another with the same filter becomes active twice inside one request, the submit returns `500`. Very rare | code-review 13 |
-| One key, two bodies sent at once | Can be answered with two different jobs instead of `422` for one of them. Only when a client misuses the key | code-review 14 |
-| Body over 100 KB | `413` with code `VALIDATION_FAILED` and message `bad request` | code-review 15 |
-| `GET /jobs/{id}` reads `pg_locks` | Heavy status polling adds lock-manager contention across the database. A heartbeat column would avoid it, but changes the data model | code-review 17 |
-| Same key retried after an active-job answer | Creates a new job once that job completes (DESIGN section 2) | code-review 5 |
-| Selection blocked by a row lock shows `queued` | The blocked selection rolls back and the job stays `created`, so health is `queued`, not `stuck`, for as long as an outside session holds a lock on a matching deal. Other workspaces keep running | 07 round 2 N-01 |
-| Job list for an old, busy workspace | With most of its jobs at the lowest ids, the planner can still walk `jobs_pkey` (estimate assumes ids spread evenly); index 003 fixes empty and small workspaces | fixes-code-review 11 |
+| Limitation | Effect |
+|---|---|
+| Database down → data endpoints return `500 INTERNAL_ERROR` | `503` would say "retry". `/health` returns 503, but with code `INTERNAL_ERROR`. Calls recover by themselves when the database is back |
+| No API connect or statement timeout | While the database is paused (not down), API calls wait as long as it hangs: 10.17 s in a 10 s pause |
+| Token bucket in worker memory | After a restart or a turn on another process, the bucket starts full: 4 batches in 55 ms, then back on pace |
+| No global cap | Up to `WORKER_SLOTS × BULK_ROWS_PER_SEC` total bulk load per worker process |
+| One API process | It is the throughput ceiling: about 106 % of one core at about 3,900 req/s in a closed loop. A noisy tenant can fill it |
+| `OFFSET` paging | Deep pages cost more (about 2 ms at page 200 of a large stage). While a job runs, a stage's pages can skip or repeat a deal |
+| A → B → A gap | A deal a person moved away and back before its batch is moved by the job |
+| Plain `CREATE INDEX` in migrations 002 and 003 | Fine for a new database. On a live one it blocks writes during the build; use `CREATE INDEX CONCURRENTLY` by hand first |
+| Selection foreign-key checks | About 590–620 ms of the 0.76 s selection is two FK checks per inserted item. Accepted at 50,000; first to grow at 10× |
+| Health refinements | A job blocked from its first batch shows `progressing` for up to 10 s. A job resumed after a long pause can show `slow` for up to about 30 s |
+| Second worker container | With jobs ≤ the first container's slots, a second container may claim nothing (correct, no load spreading) |
+| Item list with a `status` filter | Reads all of the job's items (about 3 ms for 50,001) |
+| Benchmark generator | Open-loop baselines include generator start-up (max 74–182 ms). The closed loop measures the API process, not the job |
+| Batch atomicity tested only through SIGKILL timing | A kill almost always lands between batch transactions, so a change that split a batch into two commits would likely still pass |
+| No connect timeout or keepalive on the pools (worker too) | During a network partition a query or `connect()` waits for the OS TCP timeout; the slot is stuck that long. The server's idle timeouts free the job lock |
+| Two submit conflicts in a row | If the matching active job finishes and another with the same filter becomes active twice inside one request, the submit returns `500`. Very rare |
+| One key, two bodies sent at once | Can be answered with two different jobs instead of `422` for one of them. Only when a client misuses the key |
+| Body over 100 KB | `413` with code `VALIDATION_FAILED` and message `bad request` |
+| `GET /jobs/{id}` reads `pg_locks` | Heavy status polling adds lock-manager contention across the database. A heartbeat column would avoid it, but changes the data model |
+| Same key retried after an active-job answer | Creates a new job once that job completes (DESIGN section 2) |
+| Selection blocked by a row lock shows `queued` | The blocked selection rolls back and the job stays `created`, so health is `queued`, not `stuck`, for as long as an outside session holds a lock on a matching deal. Other workspaces keep running |
+| Job list for an old, busy workspace | With most of its jobs at the lowest ids, the planner can still walk `jobs_pkey` (estimate assumes ids spread evenly); index 003 fixes empty and small workspaces |
 
 ## Repository layout
 
@@ -363,28 +360,5 @@ From the QA and performance reports. None breaks the job's correctness; every QA
 ├── scripts/
 │   ├── migrate.ts  seed.ts
 │   └── bench/       benchmark harness (run.mjs, run-all.sh, load, openloop, explain, summarize)
-├── test/            34 end-to-end tests + helpers
-└── reports/         build, QA and performance reports
+└── test/            34 end-to-end tests + helpers
 ```
-
-## Reports
-
-| File | What it is |
-|---|---|
-| `reports/00-analysis.md` | Requirements map, document conflicts and how they were resolved, build plan, resolution log |
-| `reports/build-db.md` | Seed design, SQL review with candidate indexes, lock behaviour proof |
-| `reports/build-worker.md` | Worker and runtime build: layout, decisions beyond the LLD, verification |
-| `reports/build-api.md` | API build: decisions the LLD left open, manual verification |
-| `reports/build-tests.md` | The tests mapped to LLD 8, and which guards were proved by mutation |
-| `reports/01-functional-test.md` | Independent functional QA, rounds 1 and 2 |
-| `reports/fixes-phase3.md` | Fixes for functional QA: foreign stage → 404, health rate rule |
-| `reports/02-accuracy.md` | Independent accuracy QA (boundaries, concurrency, failure), rounds 1 and 2 |
-| `reports/fixes-phase4.md` | Fixes for accuracy QA: database restart, attempts reset, `created_to`, NUL byte |
-| `reports/03-performance-1.md` | Performance round 1: harness, results, ranked bottlenecks |
-| `reports/fixes-perf-1.md` | Performance fixes 1: item update, migration 002 indexes, item list paging |
-| `reports/04-performance-2.md` | Performance round 2: re-measurement, open loop, CPU ceiling |
-| `reports/fixes-perf-2.md` | Performance fixes 2: item update independent of statistics |
-| `reports/05-performance-final.md` | Final measurement, 3+ runs per case; source of `BENCHMARKS.md` |
-| `reports/06-final-accuracy.md` | Final regression QA after the performance changes |
-| `reports/code-review.md` | Branch code review, 18 ranked findings |
-| `reports/fixes-code-review.md` | Fixes for the code review: what changed, the failing-first proof per test, what was not fixed and why |
