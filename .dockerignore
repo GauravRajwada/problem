@@ -1,8 +1,6 @@
 node_modules
 dist
-reports
-problem.pdf
-prompt-goal.md
+archive
 .git
 .env
 *.log
