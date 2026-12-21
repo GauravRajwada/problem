@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Every measurement of reports/03-performance-1.md and 04-performance-2.md, each on a re-created stack
+# Every benchmark measurement, each on a re-created stack
 # (down -v + seed --size large). Output: one JSON file per step in $OUT (default scripts/bench/results/raw).
 #   STEPS="a b c d o" (default "a b c d"); o = open loop at round 1's request rate, x2.
 set -euo pipefail

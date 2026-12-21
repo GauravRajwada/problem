@@ -1,7 +1,7 @@
 import { PoolClient } from 'pg';
 
 /**
- * Updates one job and writes its job_history row in the same statement (LLD 3.3).
+ * Updates one job and writes its job_history row in the same statement.
  * `set` may reference params from $2 on; $1 is the job id. updated_by is always NULL (worker).
  * Returns the new status and attempts, or null when no row matched `extraWhere`.
  */

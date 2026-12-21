@@ -42,7 +42,7 @@ async function submitAndSelect(ws: Workspace, from: number, target: number): Pro
   return { ref: sub.body.reference_id, job };
 }
 
-const RETRYABLE = new Set(['55P03', '40P01']); // lock_not_available, deadlock_detected (LLD 5.4: retry the batch)
+const RETRYABLE = new Set(['55P03', '40P01']); // lock_not_available, deadlock_detected: the batch is retried
 
 async function runBatchesUntilDone(client: PoolClient, job: JobRow, batchSize: number): Promise<number> {
   let batches = 0;

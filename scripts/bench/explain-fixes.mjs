@@ -1,4 +1,4 @@
-// EXPLAIN (ANALYZE, BUFFERS) cases for reports/fixes-perf-1.md. Every case runs in a transaction that is rolled
+// EXPLAIN (ANALYZE, BUFFERS) cases for the first performance fixes. Every case runs in a transaction that is rolled
 // back; "idx" variants create or drop the migration 002 indexes inside that transaction, so the script gives the
 // same cases on a stack with or without migration 002. Needs a completed job of 40,000+ items (run `bulk` first).
 //   node scripts/bench/explain-fixes.mjs [--repeat 3]

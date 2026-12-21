@@ -62,7 +62,7 @@ export interface HealthInput {
   total_items_skipped: number;
 }
 
-/** LLD section 6: first matching rule wins. */
+/** First matching rule wins. */
 export async function jobHealth(pool: Pool, job: HealthInput): Promise<JobHealth> {
   if (job.status === 'completed') return 'done';
   if (job.status === 'failed') return 'failed';

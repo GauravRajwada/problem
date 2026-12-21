@@ -23,7 +23,7 @@ async function jobsWithKey(key: string): Promise<number> {
   return scalar(pool, 'SELECT count(*)::int FROM jobs WHERE idempotency_key = $1', [key]);
 }
 
-// Guards: UNIQUE (workspace_id, idempotency_key) + INSERT ... ON CONFLICT DO NOTHING (LLD 4.7)
+// Guards: UNIQUE (workspace_id, idempotency_key) + INSERT ... ON CONFLICT DO NOTHING
 test('same key twice returns the same job; second call is a 200 replay', async () => {
   const ws = await createWorkspace(pool, 'idem-twice');
   const key = randomUUID();
@@ -63,7 +63,7 @@ test('10 concurrent requests with the same key create one job, no 500', async ()
   assert.equal(await jobsWithKey(key), 1);
 });
 
-// Guards: filter column compare on replay (LLD 4.7 step 3)
+// Guards: filter column compare on replay
 test('same key with a different body is refused with 422 IDEMPOTENCY_KEY_REUSED', async () => {
   const ws = await createWorkspace(pool, 'idem-reused');
   const key = randomUUID();

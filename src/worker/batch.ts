@@ -14,7 +14,7 @@ export interface BatchResult {
 }
 
 /**
- * LLD 5.3: one batch in one transaction, or (no pending items) marks the job completed.
+ * One batch in one transaction, or (no pending items) marks the job completed.
  * Does not take or release the advisory lock. On error it rolls back and rethrows.
  */
 export async function processBatch(

@@ -1,4 +1,4 @@
--- Speed indexes (LLD 3.5), chosen from reports/03-performance-1.md and measured in reports/fixes-perf-1.md.
+-- Speed indexes, each chosen and measured in the performance rounds (see BENCHMARKS.md).
 -- Plain CREATE INDEX: migrations run in a transaction. On a live database, build them with CONCURRENTLY instead.
 
 -- GET /opportunities (one stage of one workspace, in id order) and the selection's stage filter.

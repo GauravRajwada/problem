@@ -77,7 +77,7 @@ test('job in workspace A running, API calls in workspace B succeed during it', a
   await assertJobConsistent(pool, await jobIdOf(pool, ref), assert);
 });
 
-// LLD 4.1: another workspace's data is always 404, also as a list filter.
+// Another workspace's data is always 404, also as a list filter.
 test("GET /opportunities with another workspace's stage_id is 404; own empty stage is 200", async () => {
   const a = await createWorkspace(pool, 'list-scope-a');
   const b = await createWorkspace(pool, 'list-scope-b');

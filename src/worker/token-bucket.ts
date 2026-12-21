@@ -1,5 +1,5 @@
 /**
- * Per-job token bucket in worker memory (LLD 5.4). A new bucket starts full.
+ * Per-job token bucket in worker memory. A new bucket starts full.
  * take() reserves tokens at once and returns how long to wait before using them.
  */
 export class TokenBuckets {

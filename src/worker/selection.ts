@@ -16,7 +16,7 @@ const FILTERS: Array<[column: string, clause: string]> = [
 ];
 
 /**
- * LLD 5.2. Does not take or release the advisory lock. On any other error, a lock timeout included, it rolls back
+ * Copies the job's matching deals into job_items in one transaction. Does not take or release the advisory lock. On any other error, a lock timeout included, it rolls back
  * and rethrows.
  */
 export async function runSelection(

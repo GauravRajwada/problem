@@ -1,4 +1,4 @@
-// EXPLAIN (ANALYZE, BUFFERS) cases for reports/fixes-perf-2.md: the batch's `UPDATE job_items`, as shipped before
+// EXPLAIN (ANALYZE, BUFFERS) cases for the second performance fix: the batch's `UPDATE job_items`, as shipped before
 // round 2 ("by_id", guard `status = 'pending'`) and with the guard written as "not final yet" ("not_final",
 // `status NOT IN ('completed', 'skipped')`, the same rows under the CHECK on job_items.status). Each setup runs
 // in a transaction that is rolled back; each statement runs under a savepoint that is rolled back.

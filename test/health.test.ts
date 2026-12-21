@@ -62,7 +62,7 @@ async function healthOf(label: string, rows: [number, number][], locked = true):
   return r.body.health;
 }
 
-// LLD 6 rule 6, refined: selection rows (processed 0) do not count as the start of the rate once a batch
+// Rate rule: selection rows (processed 0) do not count as the start of the rate once a batch
 // has committed, and a rate over less than 10 s is not judged.
 test('health: a newly started job is not slow; a job that stops moving is slow, then stuck', async () => {
   assert.equal(await healthOf('selected-3s', [[3, 0], [3, 0]]), 'progressing', 'selected 3 s ago, no batch yet');

@@ -1,4 +1,4 @@
-// Benchmark orchestrator. See scripts/bench/README section in reports/03-performance-1.md.
+// Benchmark orchestrator. Method and commands: BENCHMARKS.md.
 //   node scripts/bench/run.mjs fresh [--rows-per-sec N]   re-create the stack (down -v), seed --size large
 //   node scripts/bench/run.mjs bulk                         A: one bulk move of the chosen filter
 //   node scripts/bench/run.mjs load --mode baseline|during [--vus 8] [--seconds 30]   B (+ D statements)

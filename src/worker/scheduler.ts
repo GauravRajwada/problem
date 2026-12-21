@@ -39,7 +39,7 @@ function isLockConflict(err: unknown): boolean {
   return err instanceof DatabaseError && (err.code === '55P03' || err.code === '40P01');
 }
 
-/** Scheduler, claim and run loop (LLD 5.1, 5.4). One slot works one job at a time on its own connection. */
+/** Scheduler, claim and run loop. One slot works one job at a time on its own connection. */
 @Injectable()
 export class WorkerService implements OnApplicationBootstrap, BeforeApplicationShutdown {
   private stopping = false;
@@ -136,7 +136,7 @@ export class WorkerService implements OnApplicationBootstrap, BeforeApplicationS
       log('job_error', { slot, job_id: turn.jobId, error: (err as Error).message, code: (err as DatabaseError).code });
       return false;
     } finally {
-      // Any error, even a retried lock timeout, destroys the connection (LLD 5.1 step 7).
+      // Any error, even a retried lock timeout, destroys the connection.
       client.release(turn.error);
     }
   }

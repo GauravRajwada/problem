@@ -3,7 +3,7 @@ import { log } from './log';
 
 const MAX_BACKOFF_MS = 30_000;
 
-/** One dedicated connection running LISTEN jobs (LLD 5.1 step 1). Reconnects with backoff. */
+/** One dedicated connection running LISTEN jobs. Reconnects with backoff. */
 export class JobsListener {
   private client: Client | null = null;
   private stopped = false;
