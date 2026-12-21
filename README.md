@@ -18,7 +18,7 @@ A small CRM backend whose main feature is moving many deals ("opportunities") to
 | `worker` | Node process with no HTTP. Claims jobs and moves deals in batches |
 | `migrate`, `seed`, `test` | One-shot containers |
 
-PostgreSQL is the queue. `POST /jobs` inserts a `jobs` row and sends `pg_notify('jobs', id)`. The worker listens on that channel and also polls every 5 s. There is no Redis or Kafka (`DESIGN.md` section 8).
+PostgreSQL is the queue. `POST /jobs` inserts a `jobs` row and sends `pg_notify('jobs', id)`. The worker listens on that channel and also polls every 5 s. There is no Redis or Kafka (`DESIGN.md` section 7).
 
 The worker, per job:
 
