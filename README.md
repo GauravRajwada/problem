@@ -319,6 +319,8 @@ None breaks the job's correctness; every QA invariant sweep was clean.
 
 | Limitation | Effect |
 |---|---|
+| Filters without a stage have no index | Owner, status, value or date-only filters make the selection scan the whole shared `opportunities` table, every workspace included: 959 ms and 1,216 ms on 537,500 deals in the independent evaluation |
+| Selection cannot resume | It is one transaction (about 0.8 s for 46,000 deals). Six worker crashes in a row during it fail the job with `attempts_exceeded`, nothing moved |
 | Database down → data endpoints return `500 INTERNAL_ERROR` | `503` would say "retry". `/health` returns 503, but with code `INTERNAL_ERROR`. Calls recover by themselves when the database is back |
 | No API connect or statement timeout | While the database is paused (not down), API calls wait as long as it hangs: 10.17 s in a 10 s pause |
 | Token bucket in worker memory | After a restart or a turn on another process, the bucket starts full: 4 batches in 55 ms, then back on pace |

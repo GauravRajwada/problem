@@ -6,7 +6,7 @@ The job: move every deal that matches a filter (stage, owner, status, value rang
 
 The job runs in two steps.
 
-1. Selection. The first statement marks the job `in_progress`; if another job of the workspace is running, the database refuses it in about 1 ms, before any deal is read. Then one `INSERT … SELECT` copies every matching deal into `job_items` with the deal's stage at that moment (`from_stage_id`), and sets `total_items`, in the same transaction. Over 50,000 matches, it rolls back and the job fails with `too_many_matches`; nothing is moved. All or nothing, so no resume logic. It takes only key-share locks on deals (through the `job_items` foreign key). 763 ms for about 46,000 deals.
+1. Selection. The first statement marks the job `in_progress`; if another job of the workspace is running, the database refuses it in about 1 ms, before any deal is read. Then one `INSERT … SELECT` copies every matching deal into `job_items` with the deal's stage at that moment (`from_stage_id`), and sets `total_items`, in the same transaction. Over 50,000 matches, it rolls back and the job fails with `too_many_matches`; nothing is moved. All or nothing, so no resume logic. The cost: a crash during the selection loses all of it, and each claim counts as an attempt. Six crashes in a row during the selection (about 0.8 s each time) fail the job with `attempts_exceeded` and nothing moved; the independent evaluation reproduced this. It takes only key-share locks on deals (through the `job_items` foreign key). 763 ms for about 46,000 deals.
 2. Batches. Each batch is one transaction: take and lock the next 500 `pending` items in `opportunity_id` order, lock those deals in the same order, move the ones still in `from_stage_id`, write history, mark the items (only while not yet final), add the counts PostgreSQL returns to the job counters, commit. Unpaced, a batch takes 15–18 ms.
 
 There is no cursor column. The cursor is `job_items.status = 'pending'`, committed in the same transaction as the moves. A worker killed at 30,000 of 50,000 loses at most the open batch, which rolls back completely. The next worker continues with the first `pending` item.
@@ -90,6 +90,7 @@ Measured at a fixed 736 + 350 req/s during a paced job: p95 / p99 3.2 / 5.6 ms i
 The holes:
 
 - One shared API process: about 106 % of one core at about 3,900 req/s. A noisy tenant's requests slow every tenant (the bulk job cannot; it runs in the worker).
+- Filters without a stage (owner, status, value or date only) have no index. The selection reads the whole shared `opportunities` table, every workspace included. On 537,500 deals the independent evaluation measured 959 ms for an owner-only filter and 1,216 ms for a 19-day date range, against 763 ms for the 46,000-deal stage filter.
 - One shared database server. With pacing off, a job adds about +1 ms p95 for about 3 s in both workspaces.
 - The token bucket lives in worker memory and starts full after a restart (4 batches in 55 ms). There is no global cap: total bulk load is up to `WORKER_SLOTS × BULK_ROWS_PER_SEC` per worker process.
 
@@ -97,7 +98,7 @@ The holes:
 
 Today a 500,000-deal move is refused (cap: 50,000). Raising `MAX_JOB_ITEMS`, the first to fail is the selection: one transaction that inserts every item. Of its 763 ms for 46,000 deals, about 590–620 ms is two foreign-key checks per inserted row; the read itself is 14–18 ms. At 500,000 that is about 8–9 s in one transaction (extrapolated, not measured), with a burst of disk writes and a slow start.
 
-Fix: page the selection by deal id (5,000 at a time, resume from the largest selected `opportunity_id`), and check the job's own foreign key once instead of per row. The read is already indexed by `(workspace_id, stage_id, id)`.
+Fix: page the selection by deal id (5,000 at a time, resume from the largest selected `opportunity_id`), and check the job's own foreign key once instead of per row. For filters without a stage, the selection's read fails first: it scans the whole shared table, so at 20M deals it takes many seconds inside one transaction and loads every workspace. Fix: indexes on `(workspace_id, created_by)` and `(workspace_id, created_at)`, or require a stage. A stage filter's read is already indexed by `(workspace_id, stage_id, id)`.
 
 Measured to hold: the batch's cost does not grow with job size. On a 465,330-item job with stale statistics, the item update's scan takes 0.28 ms on the first batch, where the earlier statement took 76 ms.
 
@@ -109,14 +110,15 @@ Next to fail:
 
 ## 7. Another week, ranked
 
-1. Paged selection without per-row FK checks (section 6), so large jobs start fast and the cap can be raised.
-2. Cancel endpoint.
-3. Several API processes and a per-workspace request limit: the API process is the measured ceiling and the isolation hole above the database.
-4. Token bucket state in the database, plus one global cap across workspaces.
-5. API connect and statement timeouts, and `503` for "database unavailable": today a paused database makes calls wait (10.17 s in a 10 s pause), and a stopped one returns `500`.
-6. Adaptive pacing: slow the token bucket when API p95 rises.
-7. Retention for `job_items` and history.
-8. Real auth for `X-User-Id`, and metrics (rate, queue length, lock waits).
+1. Paged selection without per-row FK checks (section 6), so large jobs start fast, a crash during selection resumes instead of using up attempts, and the cap can be raised. Plus a test that kills the worker during selection.
+2. Indexes for filters without a stage (section 6), so they stop scanning every workspace.
+3. Cancel endpoint.
+4. Several API processes and a per-workspace request limit: the API process is the measured ceiling and the isolation hole above the database.
+5. Token bucket state in the database, plus one global cap across workspaces.
+6. API connect and statement timeouts, and `503` for "database unavailable": today a paused database makes calls wait (10.17 s in a 10 s pause), and a stopped one returns `500`.
+7. Adaptive pacing: slow the token bucket when API p95 rises.
+8. Retention for `job_items` and history.
+9. Real auth for `X-User-Id`, and metrics (rate, queue length, lock waits).
 
 ## 8. Choices not made
 
