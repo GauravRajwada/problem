@@ -1,6 +1,6 @@
 # Bulk Stage Move — Design
 
-The job moves every deal that matches a filter (stage, owner, status, value range, date range) to one target stage, in the background. Tables and endpoints are in `LLD.md`; numbers are in `BENCHMARKS.md`. PostgreSQL is the only store and also the queue.
+The job moves every deal that matches a filter (stage, owner, status, value range, date range) to one target stage, in the background. Tables are in `migrations/001_init.sql`, endpoints in `README.md`, numbers in `BENCHMARKS.md`. PostgreSQL is the only store and also the queue.
 
 ## 1. Chunking, and how the cursor survives a restart
 

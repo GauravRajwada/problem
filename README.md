@@ -7,7 +7,6 @@ A small CRM backend whose main feature is moving many deals ("opportunities") to
 | `README.md` | How to run, seed, test and call it; what is and is not built; known limits |
 | `DESIGN.md` | Why it works this way: chunking, idempotency, concurrency, isolation, scale limits |
 | `BENCHMARKS.md` | Measured numbers, hardware and method |
-| `LLD.md` | Tables, API contract, worker steps, tests. The engineering hand-off, with "As built" notes |
 
 ## Architecture
 
@@ -116,7 +115,7 @@ What the tests cover (34 tests, 10 files in `test/`):
 
 ## API
 
-All paths are relative to `http://localhost:3000`. Full contract: `LLD.md` section 4.
+All paths are relative to `http://localhost:3000`.
 
 ### Conventions
 
@@ -349,7 +348,7 @@ None breaks the job's correctness; every QA invariant sweep was clean.
 ```text
 .
 ├── docker-compose.yml  Dockerfile  package.json  tsconfig.json
-├── README.md  DESIGN.md  LLD.md  BENCHMARKS.md
+├── README.md  DESIGN.md  BENCHMARKS.md
 ├── migrations/      001_init.sql (schema + correctness indexes), 002_speed_indexes.sql, 003_jobs_list_index.sql
 ├── src/
 │   ├── main.ts  app.module.ts          API process
